@@ -1,6 +1,24 @@
-# gridterm
+<p align="center">
+  <img src="data/io.github.halogass.Gridterm.svg" width="128" height="128" alt="gridterm icon">
+</p>
 
-Many terminals in one window, in a grid you design yourself.
+<h1 align="center">gridterm</h1>
+
+<p align="center">
+  <b>Many terminals in one window, in a grid you design yourself.</b><br>
+  A lightweight tiling terminal for Linux, built with Rust, GTK 4 and VTE.
+</p>
+
+<p align="center">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-stable-orange.svg">
+  <img alt="GTK 4 + VTE" src="https://img.shields.io/badge/GTK%204-VTE-4a86cf.svg">
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-lightgrey.svg">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/main.png" alt="gridterm with a big pane on the left and two panes on the right" width="900">
+</p>
 
 gridterm is a small Linux terminal built with Rust, GTK 4 and VTE (the same
 terminal engine as GNOME Terminal). One window holds as many terminals as you
@@ -10,6 +28,22 @@ save the arrangement as a preset. Each pane can also have its own tabs.
 It is meant for people who keep several long-running command-line sessions
 open at once (AI coding agents, builds, servers, logs) and are tired of
 arranging separate terminal windows by hand.
+
+## Screenshots
+
+**Design a grid.** Drag across cells to merge them into one pane, drag the
+lines to resize, and right-click a pane to give it a start folder.
+
+<p align="center"><img src="docs/screenshots/grid-editor.png" alt="The grid editor: dragging across two cells to merge them" width="480"></p>
+
+**Rearrange by dragging.** Pick a pane up by its title bar and drop it on the
+edge of another pane to dock it there, or in the middle to swap them.
+
+<p align="center"><img src="docs/screenshots/drag-to-dock.png" alt="Dragging a pane onto the left edge of another pane" width="900"></p>
+
+In the first screenshot, the pane with the yellow border finished its test
+run while you were looking elsewhere. Panes that ring the bell, or that were
+busy and then go quiet, are highlighted until you look at them.
 
 ## Features
 
@@ -21,6 +55,8 @@ arranging separate terminal windows by hand.
 - **Drag panes**: drag a pane by its title bar and drop it in the middle of
   another pane to swap them, or on an edge to dock beside it.
 - **Zoom**: make one pane fill the window for a moment, then put it back.
+- **Full screen**: F11 hides the title bar and gives the whole screen to
+  your terminals.
 - **Tabs inside each pane**: a new tab opens in the folder the active tab is in.
 - **Title bars**: each pane shows its folder, git branch and running command
   (plus the title a program sets, such as a task name).
@@ -73,8 +109,8 @@ gridterm --list-layouts        list available layouts
 ```
 
 The title bar has **Grid** (the grid editor), **Layouts** (load a preset),
-**Save** (save the current layout), plus buttons for a new window, equal-sized
-panes, and the shortcut sheet.
+**Save** (save the current layout), plus buttons for full screen, a new
+window, equal-sized panes, and the shortcut sheet.
 
 ### Shortcuts
 
