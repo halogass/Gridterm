@@ -75,6 +75,24 @@ busy and then go quiet, are highlighted until you look at them.
 
 ## Install
 
+### Download a release (x86_64)
+
+Grab `gridterm-vX.Y.Z-x86_64-linux.tar.gz` from the
+[Releases](https://github.com/halogass/Gridterm/releases) page, then:
+
+```sh
+tar -xzf gridterm-v*-x86_64-linux.tar.gz
+cd gridterm-v*-x86_64-linux
+./install.sh                     # or: ./install.sh --desktop-shortcut
+```
+
+The prebuilt binary needs glibc 2.39 or newer with GTK 4.14+ and VTE 0.76+
+(Ubuntu 24.04+, Debian 13+, Fedora 40+). On Debian/Ubuntu the runtime
+libraries are `sudo apt install libgtk-4-1 libvte-2.91-gtk4-0`. On an older
+system, build from source instead.
+
+### Build from source
+
 You need Rust (stable) and the GTK 4 and VTE development files.
 
 ```sh

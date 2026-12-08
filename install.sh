@@ -26,15 +26,31 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-if ! pkg-config --exists gtk4 vte-2.91-gtk4; then
-    echo "Missing GTK4/VTE development files. On Debian/Ubuntu:" >&2
-    echo "    sudo apt install libgtk-4-dev libvte-2.91-gtk4-dev" >&2
-    exit 1
+if [ -f Cargo.toml ]; then
+    # Source checkout: build it.
+    if ! pkg-config --exists gtk4 vte-2.91-gtk4; then
+        echo "Missing GTK4/VTE development files. On Debian/Ubuntu:" >&2
+        echo "    sudo apt install libgtk-4-dev libvte-2.91-gtk4-dev" >&2
+        exit 1
+    fi
+    cargo build --release
+    BIN=target/release/gridterm
+else
+    # Release package: use the prebuilt binary next to this script.
+    BIN=./gridterm
+    if [ ! -x "$BIN" ]; then
+        echo "No gridterm binary found next to install.sh." >&2
+        exit 1
+    fi
+    if command -v ldd >/dev/null 2>&1 && ldd "$BIN" | grep -q "not found"; then
+        echo "gridterm needs the GTK 4 and VTE runtime libraries. On Debian/Ubuntu:" >&2
+        echo "    sudo apt install libgtk-4-1 libvte-2.91-gtk4-0" >&2
+        exit 1
+    fi
 fi
 
-cargo build --release
 mkdir -p "$BINDIR" "$APPDIR" "$ICONDIR"
-install -m 755 target/release/gridterm "$BINDIR/gridterm"
+install -m 755 "$BIN" "$BINDIR/gridterm"
 install -m 644 "data/$APP_ID.svg" "$ICONDIR/$APP_ID.svg"
 sed "s|^Exec=gridterm|Exec=$BINDIR/gridterm|" "data/$APP_ID.desktop" > "$APPDIR/$APP_ID.desktop"
 rm -f "$APPDIR/gridterm.desktop"   # name used by older versions
