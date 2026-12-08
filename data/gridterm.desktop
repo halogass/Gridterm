@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=gridterm
+GenericName=Terminal
+Comment=Many terminals in one window, in a customisable grid
+Exec=gridterm
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;GTK;
+Keywords=terminal;shell;tiling;grid;split;tabs;
+StartupNotify=true
+StartupWMClass=gridterm
+Actions=new-fresh;
+
+[Desktop Action new-fresh]
+Name=New Window (fresh layout)
+Exec=gridterm --fresh
