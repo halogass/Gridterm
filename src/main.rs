@@ -84,7 +84,7 @@ fn main() -> gtk::glib::ExitCode {
             std::process::exit(2);
         }
     };
-    let app = gtk::Application::new(Some("io.github.gridterm"), gio::ApplicationFlags::NON_UNIQUE);
+    let app = gtk::Application::new(Some("io.github.halogass.Gridterm"), gio::ApplicationFlags::NON_UNIQUE);
     let keep: Rc<RefCell<Vec<Rc<window::Win>>>> = Rc::new(RefCell::new(Vec::new()));
     let args = Rc::new(RefCell::new(Some(args)));
     app.connect_activate(move |app| {

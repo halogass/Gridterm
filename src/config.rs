@@ -93,6 +93,7 @@ pub enum Action {
     FontSmaller,
     FontReset,
     NewWindow,
+    Fullscreen,
     Help,
 }
 
@@ -121,6 +122,7 @@ impl Action {
         (Action::FontSmaller, "font_smaller", &["<Ctrl><Shift>minus", "<Ctrl><Shift>underscore", "<Ctrl>minus"], "Smaller font"),
         (Action::FontReset, "font_reset", &["<Ctrl><Shift>0", "<Ctrl><Shift>parenright", "<Ctrl>0"], "Reset font size"),
         (Action::NewWindow, "new_window", &["<Ctrl><Shift>n"], "New window (separate gridterm)"),
+        (Action::Fullscreen, "fullscreen", &["F11", "<Ctrl><Shift>f"], "Full screen on / off (hides the title bar)"),
         (Action::Help, "help", &["<Ctrl><Shift>question", "<Ctrl><Shift>slash", "<Ctrl><Shift>F1"], "Show shortcuts"),
     ];
 }
@@ -410,6 +412,7 @@ pub const DEFAULT_CONFIG_TEXT: &str = r##"# gridterm configuration
 # load_layout = "<Ctrl><Shift>l"
 # save_layout = "<Ctrl><Shift>s"
 # new_window = "<Ctrl><Shift>n"
+# fullscreen = ["F11", "<Ctrl><Shift>f"]
 # help = "<Ctrl><Shift>question"
 
 # Layout presets. Write the grid like CSS grid-template-areas: one string per

@@ -53,9 +53,10 @@ sudo pacman -S gtk4 vte4
 Then:
 
 ```sh
-git clone <this repository> gridterm
+git clone https://github.com/halogass/Gridterm.git gridterm
 cd gridterm
-./install.sh                 # installs to ~/.local/bin and adds a launcher entry
+./install.sh                 # binary in ~/.local/bin, icon, and an app-menu entry
+./install.sh --desktop-shortcut   # same, plus a launcher on your Desktop
 ```
 
 Use `BINDIR=~/bin ./install.sh` to install somewhere else, and
@@ -96,6 +97,7 @@ full-screen terminal apps. You can change any of them in the config.
 | Ctrl+Shift+C / V | Copy / paste |
 | Ctrl+Shift+Plus / Minus / 0 | Font size |
 | Ctrl+Shift+N | New window |
+| F11 or Ctrl+Shift+F | Full screen on / off (hides the title bar) |
 | Ctrl+Shift+? | Show all shortcuts |
 
 Mouse: drag a title bar to move a pane, double-click a title bar to zoom,

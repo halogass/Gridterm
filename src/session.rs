@@ -16,6 +16,8 @@ pub struct SavedWindow {
     pub height: i32,
     #[serde(default)]
     pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
     #[serde(default = "one")]
     pub font_scale: f64,
     pub layout: Node,

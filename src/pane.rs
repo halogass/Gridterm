@@ -318,6 +318,7 @@ fn context_menu() -> gio::Menu {
     s2.append(Some("Split Right"), Some("pane.split-right"));
     s2.append(Some("Split Down"), Some("pane.split-down"));
     s2.append(Some("Zoom / Unzoom"), Some("pane.zoom"));
+    s2.append(Some("Full Screen On / Off"), Some("pane.fullscreen"));
     m.append_section(None, &s2);
     let s3 = gio::Menu::new();
     s3.append(Some("Close Tab"), Some("pane.close-tab"));
@@ -438,6 +439,7 @@ impl Pane {
             ("split-right", Action::SplitRight),
             ("split-down", Action::SplitDown),
             ("zoom", Action::Zoom),
+            ("fullscreen", Action::Fullscreen),
             ("close-tab", Action::CloseTab),
             ("close-pane", Action::ClosePane),
         ] {

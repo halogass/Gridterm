@@ -33,6 +33,7 @@ pub struct Win {
     next_id: Cell<u32>,
     session: Session,
     close_confirmed: Cell<bool>,
+    header: RefCell<Option<gtk::HeaderBar>>,
     font: pango::FontDescription,
     colors: (gdk::RGBA, gdk::RGBA, Option<gdk::RGBA>, Vec<gdk::RGBA>),
 }
@@ -52,11 +53,15 @@ impl Win {
         let saved = if restore { session.load() } else { None };
         let window = gtk::ApplicationWindow::new(app);
         window.set_title(Some("gridterm"));
-        window.set_icon_name(Some("utilities-terminal"));
+        gtk::Window::set_default_icon_name("io.github.halogass.Gridterm");
+        window.set_icon_name(Some("io.github.halogass.Gridterm"));
         let (w, h, max) = saved.as_ref().map(|s| (s.width, s.height, s.maximized)).unwrap_or((1280, 800, false));
         window.set_default_size(w.max(300), h.max(200));
         if max {
             window.maximize();
+        }
+        if saved.as_ref().is_some_and(|s| s.fullscreen) {
+            window.fullscreen();
         }
         let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
         host.add_css_class("gt-host");
@@ -81,6 +86,7 @@ impl Win {
             next_id: Cell::new(1),
             session,
             close_confirmed: Cell::new(false),
+            header: RefCell::new(None),
             colors,
         });
         if win.cfg.header_bar {
@@ -816,6 +822,13 @@ impl Win {
                     dialogs::message(self, "Cannot open a new window", &e.to_string());
                 }
             }
+            Action::Fullscreen => {
+                if self.window.is_fullscreen() {
+                    self.window.unfullscreen();
+                } else {
+                    self.window.fullscreen();
+                }
+            }
             Action::Help => dialogs::help(self),
         }
     }
@@ -873,7 +886,27 @@ impl Win {
             }
         });
         hb.pack_end(&neww);
+        let full = gtk::Button::from_icon_name("view-fullscreen-symbolic");
+        full.set_tooltip_text(Some("Full screen (F11 or Ctrl+Shift+F; same key to leave)"));
+        full.set_focus_on_click(false);
+        let w = Rc::downgrade(self);
+        full.connect_clicked(move |_| {
+            if let Some(win) = w.upgrade() {
+                win.run(Action::Fullscreen);
+            }
+        });
+        hb.pack_end(&full);
         self.window.set_titlebar(Some(&hb));
+        *self.header.borrow_mut() = Some(hb);
+        // The title bar disappears in full screen; it comes back on leaving it.
+        let w = Rc::downgrade(self);
+        self.window.connect_fullscreened_notify(move |win_| {
+            if let Some(win) = w.upgrade() {
+                if let Some(hb) = win.header.borrow().as_ref() {
+                    hb.set_visible(!win_.is_fullscreen());
+                }
+            }
+        });
     }
 
     fn install_keys(self: &Rc<Self>) {
@@ -989,11 +1022,12 @@ impl Win {
     pub fn save_session(&self) {
         let Some(layout) = self.snapshot() else { return };
         let maximized = self.window.is_maximized();
-        let (width, height) = if maximized {
+        let fullscreen = self.window.is_fullscreen();
+        let (width, height) = if maximized || fullscreen {
             self.window.default_size()
         } else {
             (self.window.width(), self.window.height())
         };
-        self.session.save(&SavedWindow { width, height, maximized, font_scale: self.font_scale.get(), layout });
+        self.session.save(&SavedWindow { width, height, maximized, fullscreen, font_scale: self.font_scale.get(), layout });
     }
 }
