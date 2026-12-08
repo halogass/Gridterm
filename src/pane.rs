@@ -499,8 +499,22 @@ impl Pane {
         // Claim presses on the title bar right away (shared with the drag
         // source through a gesture group) so the split divider just above
         // can't take them over.
+        // Presses on the title bar's own buttons (tabs, +, split, zoom,
+        // close) are left alone so those buttons still get their clicks.
         let hold = gtk::GestureClick::new();
-        hold.connect_pressed(|g, _, _, _| {
+        hold.connect_pressed(|g, _, x, y| {
+            let Some(bar) = g.widget() else { return };
+            let mut hit = bar.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(w) = hit {
+                if w == bar {
+                    break;
+                }
+                if w.is::<gtk::Button>() {
+                    g.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                hit = w.parent();
+            }
             g.set_state(gtk::EventSequenceState::Claimed);
         });
         titlebar.add_controller(src.clone());
