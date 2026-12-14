@@ -433,6 +433,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/icon.svg", asset!("icon.svg", "image/svg+xml"))
         .route("/icon-192.png", asset!("icon-192.png", "image/png"))
         .route("/icon-512.png", asset!("icon-512.png", "image/png"))
+        .route("/icon-maskable-512.png", asset!("icon-maskable-512.png", "image/png"))
         .route("/vendor/xterm.js", asset!("vendor/xterm.js", "text/javascript; charset=utf-8"))
         .route("/vendor/xterm.css", asset!("vendor/xterm.css", "text/css; charset=utf-8"))
         .route("/api/me", get(me))

@@ -8,7 +8,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="gridterm">
 <title>gridterm</title>
-<link rel="manifest" href="/manifest.webmanifest">
+<!-- use-credentials: behind Cloudflare Access the manifest needs the
+     Access cookie, or the browser gets the sign-in page and offers no install. -->
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/vendor/xterm.css">
