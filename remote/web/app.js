@@ -1,0 +1,869 @@
+// gridterm remote: phone-first web UI. No framework, no inline scripts
+// (the page runs under a strict Content-Security-Policy).
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (_) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) { /* private mode */ } },
+};
+
+const S = {
+  me: null,
+  csrf: null,
+  windows: [],
+  viewers: {},
+  order: [],          // tabs in list order (for swiping)
+  current: null,      // open session name
+  control: false,
+  fit: false,
+  ws: null,
+  wsWanted: false,
+  retry: 0,
+  term: null,
+  size: { cols: 80, rows: 24 },
+  scale: store.get('gt.scale', 1),
+  ctrl: false,
+  alt: false,
+  hiddenAt: 0,
+  pollTimer: 0,
+  gridTerms: new Map(),
+};
+
+const FONT = 'ui-monospace, "DejaVu Sans Mono", "Ubuntu Mono", Menlo, Consolas, monospace';
+const THEME = {
+  background: '#1e1e1e', foreground: '#f0eff4', cursor: '#f0eff4', selectionBackground: '#4a4a55',
+  black: '#171421', red: '#c01c28', green: '#26a269', yellow: '#a2734c', blue: '#12488b', magenta: '#a347ba', cyan: '#2aa1b3', white: '#d0cfcc',
+  brightBlack: '#5e5c64', brightRed: '#f66151', brightGreen: '#33da7a', brightYellow: '#e9ad0c', brightBlue: '#2a7bde', brightMagenta: '#c061cb', brightCyan: '#33c7de', brightWhite: '#ffffff',
+};
+
+// ---------- small UI helpers ----------
+
+let toastTimer = 0;
+function toast(msg, ms = 2600) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+function banner(msg) {
+  const b = $('banner');
+  b.textContent = msg || '';
+  b.hidden = !msg;
+}
+
+function show(screen) {
+  for (const id of ['lock', 'list', 'term']) $(id).hidden = id !== screen;
+}
+
+// Keep the app above the phone keyboard and inside the visible area.
+function trackViewport() {
+  const vv = window.visualViewport;
+  const apply = () => {
+    const h = vv ? vv.height : window.innerHeight;
+    document.documentElement.style.setProperty('--vh', h + 'px');
+    document.documentElement.style.setProperty('--top', (vv ? vv.offsetTop : 0) + 'px');
+    if (S.term && !$('term').hidden) layoutTerm();
+    if (!$('grid').hidden) fitGridTerms();
+  };
+  if (vv) { vv.addEventListener('resize', apply); vv.addEventListener('scroll', apply); }
+  window.addEventListener('resize', apply);
+  apply();
+}
+
+// ---------- API ----------
+
+class AuthError extends Error {}
+
+async function api(path, body) {
+  const opt = { credentials: 'same-origin', cache: 'no-store', headers: {} };
+  if (body !== undefined) {
+    opt.method = 'POST';
+    opt.headers['Content-Type'] = 'application/json';
+    opt.headers['X-GT-Request'] = '1';
+    if (S.csrf) opt.headers['X-GT-CSRF'] = S.csrf;
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  if (r.status === 401) { lockNow(); throw new AuthError('signed out'); }
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (r.status === 403) throw new Error((typeof data === 'string' && data && data.length < 120) ? data : 'Not allowed (Cloudflare sign-in may have expired: reload the page)');
+  if (!r.ok) throw new Error((data && data.error) || (typeof data === 'string' ? data : 'Request failed'));
+  return data;
+}
+
+// ---------- passkeys ----------
+
+const b64u = {
+  dec(s) {
+    s = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)).buffer;
+  },
+  enc(buf) {
+    const b = new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  },
+};
+
+function creationOptions(o) {
+  const pk = structuredClone(o.publicKey);
+  pk.challenge = b64u.dec(pk.challenge);
+  pk.user.id = b64u.dec(pk.user.id);
+  if (pk.excludeCredentials) pk.excludeCredentials = pk.excludeCredentials.map((c) => ({ ...c, id: b64u.dec(c.id) }));
+  return { publicKey: pk };
+}
+
+function requestOptions(o) {
+  const pk = structuredClone(o.publicKey);
+  pk.challenge = b64u.dec(pk.challenge);
+  if (pk.allowCredentials) pk.allowCredentials = pk.allowCredentials.map((c) => ({ ...c, id: b64u.dec(c.id) }));
+  return { publicKey: pk };
+}
+
+function regJSON(c) {
+  return {
+    id: c.id, rawId: b64u.enc(c.rawId), type: c.type,
+    response: {
+      attestationObject: b64u.enc(c.response.attestationObject),
+      clientDataJSON: b64u.enc(c.response.clientDataJSON),
+      transports: c.response.getTransports ? c.response.getTransports() : undefined,
+    },
+    extensions: c.getClientExtensionResults ? c.getClientExtensionResults() : {},
+  };
+}
+
+function authJSON(c) {
+  return {
+    id: c.id, rawId: b64u.enc(c.rawId), type: c.type,
+    response: {
+      authenticatorData: b64u.enc(c.response.authenticatorData),
+      clientDataJSON: b64u.enc(c.response.clientDataJSON),
+      signature: b64u.enc(c.response.signature),
+      userHandle: c.response.userHandle ? b64u.enc(c.response.userHandle) : null,
+    },
+    extensions: c.getClientExtensionResults ? c.getClientExtensionResults() : {},
+  };
+}
+
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'device';
+  const br = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'browser';
+  return `${os} ${br}`;
+}
+
+function lockError(msg) { $('lock-error').textContent = msg || ''; }
+
+async function unlock() {
+  lockError('');
+  if (!window.PublicKeyCredential) { lockError('This browser does not support passkeys.'); return; }
+  try {
+    const { ceremony, options } = await api('/api/login/start', {});
+    const cred = await navigator.credentials.get(requestOptions(options));
+    await api('/api/login/finish', { ceremony, credential: authJSON(cred) });
+    await start();
+  } catch (e) {
+    if (!(e instanceof AuthError)) lockError(e.name === 'NotAllowedError' ? 'Cancelled or timed out. Try again.' : e.message);
+  }
+}
+
+async function addDevice(ev) {
+  ev.preventDefault();
+  lockError('');
+  if (!window.PublicKeyCredential) { lockError('This browser does not support passkeys.'); return; }
+  try {
+    const { ceremony, options } = await api('/api/register/start', { code: $('add-code').value });
+    const cred = await navigator.credentials.create(creationOptions(options));
+    await api('/api/register/finish', { ceremony, credential: regJSON(cred), label: $('add-label').value.trim() || deviceLabel() });
+    $('add-code').value = '';
+    await start();
+  } catch (e) {
+    if (!(e instanceof AuthError)) lockError(e.name === 'NotAllowedError' ? 'Cancelled or timed out. Try again.' : e.message);
+  }
+}
+
+function showLock() {
+  closeTerm();
+  stopGrid();
+  stopPolling();
+  S.csrf = null;
+  const me = S.me || {};
+  $('lock-email').textContent = me.email ? `Signed in to Cloudflare as ${me.email}` : '';
+  const signin = !!me.hasPasskey;
+  $('lock-signin').hidden = !signin;
+  $('lock-add').hidden = signin;
+  $('btn-show-signin').hidden = !me.hasPasskey;
+  if (!$('add-label').value) $('add-label').value = deviceLabel();
+  show('lock');
+}
+
+async function lockNow(serverToo) {
+  if (serverToo) { try { await api('/api/logout', {}); } catch (_) { /* already out */ } }
+  try { S.me = await api('/api/me'); } catch (_) { /* keep old */ }
+  showLock();
+}
+
+// ---------- pane list ----------
+
+function tabsOf(node, out, win) {
+  if (!node) return;
+  if (node.split) { tabsOf(node.a, out, win); tabsOf(node.b, out, win); return; }
+  for (const t of node.tabs || []) out.push({ ...t, window: win, pane: node.pane });
+}
+
+function allTabs() {
+  const out = [];
+  for (const w of S.windows) tabsOf(w.layout, out, w.window);
+  return out;
+}
+
+function baseName(p) {
+  if (!p || p === '~') return '~';
+  const parts = p.replace(/\/+$/, '').split('/');
+  return parts[parts.length - 1] || '/';
+}
+
+function what(t) {
+  if (t.command) return t.title ? `▸ ${t.command} · ${t.title}` : `▸ ${t.command}`;
+  return t.branch ? '' : 'shell';
+}
+
+async function refreshPanes() {
+  const d = await api('/api/panes');
+  S.windows = d.windows || [];
+  S.viewers = d.viewers || {};
+  const tabs = allTabs();
+  // Panes that need you first, then the order gridterm shows them in.
+  S.order = tabs.map((t, i) => ({ t, i })).sort((a, b) => (b.t.attention - a.t.attention) || (a.i - b.i)).map((x) => x.t);
+  return tabs;
+}
+
+function renderCards() {
+  const box = $('cards');
+  box.textContent = '';
+  const multi = S.windows.length > 1;
+  let lastWin = null;
+  const att = S.order.filter((t) => t.attention);
+  if (att.length) box.append(el('div', 'group', 'Needs you'));
+  const list = att.concat(S.order.filter((t) => !t.attention));
+  let inRest = false;
+  for (const t of list) {
+    if (!t.attention && !inRest) {
+      inRest = true;
+      lastWin = null;
+    }
+    if (!t.attention && (multi || att.length) && t.window !== lastWin) {
+      box.append(el('div', 'group', multi ? `Window ${t.window}` : 'All tabs'));
+      lastWin = t.window;
+    }
+    const c = el('button', 'card' + (t.attention ? ' attention' : ''));
+    const r1 = el('div', 'row1');
+    r1.append(el('span', 'folder', baseName(t.cwd)));
+    if (t.attention) r1.append(el('span', 'badge att', 'NEEDS YOU'));
+    if (S.viewers[t.session]) r1.append(el('span', 'badge rem', 'OPEN'));
+    c.append(r1);
+    c.append(el('div', 'path', t.cwd + (t.branch ? `   ⎇ ${t.branch}` : '')));
+    const w = what(t);
+    if (w) c.append(el('div', 'what', w));
+    c.addEventListener('click', () => openTerm(t.session));
+    box.append(c);
+  }
+  $('empty').hidden = list.length > 0;
+}
+
+// ---------- grid (tablet / laptop) ----------
+
+const wide = () => window.matchMedia('(min-width: 768px) and (min-height: 500px)').matches;
+
+function gridKey() {
+  return JSON.stringify(S.windows.map((w) => [w.window, w.layout]), (k, v) => (k === 'attention' || k === 'command' || k === 'title' || k === 'cwd' || k === 'branch' || k === 'focused' ? undefined : v));
+}
+let lastGridKey = '';
+
+function buildGridNode(node) {
+  if (node.split) {
+    const d = el('div', 'split ' + (node.split === 'h' ? 'h' : 'v'));
+    const a = buildGridNode(node.a);
+    const b = buildGridNode(node.b);
+    a.style.flex = `${node.ratio} 1 0`;
+    b.style.flex = `${1 - node.ratio} 1 0`;
+    d.append(a, b);
+    return d;
+  }
+  const t = node.tabs[Math.min(node.active || 0, node.tabs.length - 1)];
+  const cell = el('div', 'cell');
+  cell.dataset.session = t.session;
+  const title = el('div', 'ctitle');
+  cell.append(title, el('div', 'cterm'));
+  cell.addEventListener('click', () => openTerm(t.session));
+  return cell;
+}
+
+function renderGrid() {
+  const g = $('grid');
+  const key = gridKey();
+  if (key !== lastGridKey) {
+    stopGrid();
+    g.textContent = '';
+    if (S.windows.length) g.append(buildGridNode(S.windows[0].layout));
+    lastGridKey = key;
+    for (const cell of g.querySelectorAll('.cell')) startGridTerm(cell);
+  }
+  const bySession = new Map(allTabs().map((t) => [t.session, t]));
+  for (const cell of g.querySelectorAll('.cell')) {
+    const t = bySession.get(cell.dataset.session);
+    if (!t) continue;
+    cell.classList.toggle('attention', !!t.attention);
+    const title = cell.querySelector('.ctitle');
+    title.textContent = '';
+    title.append(el('span', '', t.cwd + (t.branch ? `  ⎇ ${t.branch}` : '') + (t.command ? `  ▸ ${t.command}` : '')));
+    if (t.attention) title.append(el('span', 'badge att', 'NEEDS YOU'));
+  }
+}
+
+function startGridTerm(cell) {
+  if (!window.Terminal) return;
+  const host = cell.querySelector('.cterm');
+  const term = new window.Terminal({ fontFamily: FONT, fontSize: 10, theme: THEME, disableStdin: true, cursorBlink: false, scrollback: 0 });
+  term.open(host);
+  const ent = { term, host, ws: null, size: { cols: 80, rows: 24 }, closed: false };
+  S.gridTerms.set(cell.dataset.session, ent);
+  const connect = () => {
+    if (ent.closed) return;
+    const ws = new WebSocket(wsURL(cell.dataset.session, false, false));
+    ws.binaryType = 'arraybuffer';
+    ent.ws = ws;
+    ws.onmessage = (m) => {
+      if (typeof m.data === 'string') {
+        const d = JSON.parse(m.data);
+        if (d.t === 'size') { ent.size = { cols: d.cols, rows: d.rows }; fitOne(ent); }
+      } else term.write(new Uint8Array(m.data));
+    };
+    ws.onclose = () => { if (!ent.closed) setTimeout(connect, 3000); };
+  };
+  connect();
+}
+
+function fitOne(ent) {
+  const w = ent.host.clientWidth, h = ent.host.clientHeight;
+  if (!w || !h) return;
+  const byW = w / (ent.size.cols * charRatio());
+  const byH = h / (ent.size.rows * 1.2);
+  const fs = Math.max(3, Math.floor(Math.min(byW, byH) * 2) / 2);
+  ent.term.options.fontSize = fs;
+  ent.term.resize(ent.size.cols, ent.size.rows);
+}
+
+function fitGridTerms() { for (const ent of S.gridTerms.values()) fitOne(ent); }
+
+function stopGrid() {
+  for (const ent of S.gridTerms.values()) {
+    ent.closed = true;
+    try { ent.ws && ent.ws.close(); } catch (_) { /* gone */ }
+    ent.term.dispose();
+  }
+  S.gridTerms.clear();
+  lastGridKey = '';
+}
+
+// ---------- polling ----------
+
+async function poll() {
+  try {
+    await refreshPanes();
+    if (!$('list').hidden) {
+      if (wide() && S.windows.length) {
+        $('cards').hidden = true;
+        $('grid').hidden = false;
+        $('empty').hidden = true;
+        renderGrid();
+      } else {
+        if (!$('grid').hidden) { stopGrid(); $('grid').hidden = true; }
+        $('cards').hidden = false;
+        renderCards();
+      }
+    }
+    if (!$('term').hidden) updateTermTitle();
+  } catch (e) {
+    if (!(e instanceof AuthError)) toast(e.message);
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  poll();
+  S.pollTimer = setInterval(() => { if (!document.hidden) poll(); }, 3000);
+}
+
+function stopPolling() { clearInterval(S.pollTimer); S.pollTimer = 0; }
+
+// ---------- terminal view ----------
+
+let ratioCache = 0;
+function charRatio() {
+  if (ratioCache) return ratioCache;
+  const c = document.createElement('canvas').getContext('2d');
+  c.font = `100px ${FONT}`;
+  ratioCache = c.measureText('WWWWWWWWWW').width / 1000 || 0.6;
+  return ratioCache;
+}
+
+function wsURL(session, control, fit) {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws/term/${encodeURIComponent(session)}?mode=${control ? 'control' : 'view'}&fit=${fit ? 1 : 0}`;
+}
+
+function currentTab() { return allTabs().find((t) => t.session === S.current); }
+
+function updateTermTitle() {
+  const t = currentTab();
+  if (!t) return;
+  $('t-title').textContent = baseName(t.cwd) + (t.command ? `  ▸ ${t.command}` : '');
+  $('t-sub').textContent = t.cwd + (t.branch ? `   ⎇ ${t.branch}` : '') + (t.title ? `   · ${t.title}` : '');
+}
+
+function layoutTerm() {
+  if (!S.term) return;
+  const wrap = $('t-wrap');
+  const w = wrap.clientWidth;
+  if (!w) return;
+  if (S.fit) {
+    const fs = 13 * S.scale;
+    S.term.options.fontSize = Math.max(6, Math.round(fs * 2) / 2);
+    const cols = Math.max(20, Math.floor(w / (fs * charRatio())));
+    const rows = Math.max(5, Math.floor(wrap.clientHeight / (fs * 1.2)));
+    if (cols !== S.size.cols || rows !== S.size.rows) sendJSON({ t: 'resize', cols, rows });
+    S.term.resize(cols, rows);
+    return;
+  }
+  // Desktop size kept: scale the font so the whole width fits; pinch zooms.
+  const fit = w / (S.size.cols * charRatio());
+  const fs = Math.max(3, Math.floor(fit * S.scale * 2) / 2);
+  S.term.options.fontSize = fs;
+  S.term.resize(S.size.cols, S.size.rows);
+}
+
+function sendJSON(o) {
+  if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o));
+}
+
+function sendKeys(d) {
+  if (!S.control) { toast('Tap "Take control" to type'); return; }
+  sendJSON({ t: 'in', d });
+}
+
+function applySticky(d) {
+  if (S.ctrl && d.length === 1) {
+    const c = d.toUpperCase().charCodeAt(0);
+    if (c >= 64 && c <= 95) d = String.fromCharCode(c - 64);
+    else if (d === ' ') d = '\x00';
+    else if (d === '?') d = '\x7f';
+  }
+  if (S.alt) d = '\x1b' + d;
+  if (S.ctrl || S.alt) { S.ctrl = false; S.alt = false; renderKeyStates(); }
+  return d;
+}
+
+function connect() {
+  if (!S.current || !S.wsWanted) return;
+  const ws = new WebSocket(wsURL(S.current, S.control, S.fit));
+  ws.binaryType = 'arraybuffer';
+  S.ws = ws;
+  let opened = false;
+  ws.onopen = () => { opened = true; S.retry = 0; banner(''); };
+  ws.onmessage = (m) => {
+    if (typeof m.data === 'string') {
+      let d;
+      try { d = JSON.parse(m.data); } catch (_) { return; }
+      if (d.t === 'size') {
+        S.size = { cols: d.cols, rows: d.rows };
+        // Fit mode: asks for the phone's size if this is not it yet.
+        layoutTerm();
+      }
+    } else {
+      S.term.write(new Uint8Array(m.data));
+    }
+  };
+  ws.onclose = async () => {
+    if (S.ws !== ws) return;
+    S.ws = null;
+    if (!S.wsWanted) return;
+    try {
+      const me = await api('/api/me');
+      S.me = me;
+      if (!me.signedIn) { showLock(); return; }
+      await refreshPanes();
+      if (!currentTab()) { toast('That tab was closed'); closeTerm(); backToList(); return; }
+    } catch (_) { /* network down: keep trying */ }
+    S.retry = Math.min(S.retry + 1, 5);
+    banner(opened ? 'Reconnecting…' : 'Cannot connect, retrying…');
+    setTimeout(() => { if (S.wsWanted && !S.ws && !document.hidden) connect(); }, 1000 * 2 ** (S.retry - 1));
+  };
+}
+
+function openTerm(session) {
+  if (!window.Terminal) { toast('Terminal failed to load'); return; }
+  closeTerm();
+  stopGrid();
+  S.current = session;
+  S.control = false;
+  S.fit = false;
+  S.ctrl = S.alt = false;
+  S.size = { cols: 80, rows: 24 };
+  show('term');
+  $('t-box').textContent = '';
+  S.term = new window.Terminal({
+    fontFamily: FONT, fontSize: 10, theme: THEME, cursorBlink: false, scrollback: 0,
+    allowProposedApi: false, convertEol: false, macOptionIsMeta: true,
+  });
+  S.term.open($('t-box'));
+  S.term.onData((d) => { if (S.control) sendJSON({ t: 'in', d: applySticky(d) }); });
+  // Bracketed-paste friendly, but the phone keyboard sends single chars.
+  const ta = $('t-box').querySelector('textarea');
+  if (ta) { ta.setAttribute('autocorrect', 'off'); ta.setAttribute('autocapitalize', 'off'); ta.setAttribute('spellcheck', 'false'); }
+  renderMode();
+  updateTermTitle();
+  S.wsWanted = true;
+  connect();
+  history.replaceState(null, '', '#s=' + session);
+}
+
+function closeTerm() {
+  S.wsWanted = false;
+  if (S.ws) { try { S.ws.close(); } catch (_) { /* gone */ } }
+  S.ws = null;
+  if (S.term) { S.term.dispose(); S.term = null; }
+  S.current = null;
+  banner('');
+}
+
+function backToList() {
+  closeTerm();
+  history.replaceState(null, '', '#');
+  show('list');
+  poll();
+}
+
+function reconnect() {
+  if (S.ws) { const old = S.ws; S.ws = null; try { old.close(); } catch (_) { /* gone */ } }
+  S.term && S.term.reset();
+  connect();
+}
+
+function renderMode() {
+  const m = $('btn-mode');
+  m.textContent = S.control ? 'Control' : 'Take control';
+  m.classList.toggle('on', S.control);
+  $('btn-fit').hidden = !S.control;
+  $('btn-fit').classList.toggle('on', S.fit);
+  $('controls').hidden = !S.control;
+  if (S.term) S.term.options.disableStdin = !S.control;
+  setTimeout(layoutTerm, 0);
+}
+
+function toggleControl() {
+  S.control = !S.control;
+  if (!S.control) S.fit = false;
+  renderMode();
+  reconnect();
+  if (S.control) toast('You can type now. The desktop sees it too.');
+}
+
+function toggleFit() {
+  S.fit = !S.fit;
+  renderMode();
+  reconnect();
+}
+
+const KEYS = [
+  ['Esc', '\x1b'], ['Tab', '\t'], ['⇧Tab', '\x1b[Z'], ['Ctrl', 'ctrl'], ['Alt', 'alt'], ['|'],
+  ['←', '\x1b[D'], ['↑', '\x1b[A'], ['↓', '\x1b[B'], ['→', '\x1b[C'], ['↵', '\r'], ['|'],
+  ['^C', '\x03'], ['y', 'y'], ['n', 'n'], ['1', '1'], ['2', '2'], ['3', '3'], ['|'],
+  ['/', '/'], ['|', '|'], ['~', '~'], ['-', '-'], ['^D', '\x04'], ['^Z', '\x1a'], ['^L', '\x0c'],
+  ['Home', '\x1b[H'], ['End', '\x1b[F'], ['PgUp', '\x1b[5~'], ['PgDn', '\x1b[6~'],
+];
+
+function buildKeys() {
+  const box = $('keys');
+  box.textContent = '';
+  KEYS.forEach(([label, seq], i) => {
+    if (seq === undefined) { box.append(el('span', 'sep')); return; }
+    const b = el('button', '', label);
+    b.type = 'button';
+    b.dataset.k = String(i);
+    if (seq === 'ctrl' || seq === 'alt') b.dataset.sticky = seq;
+    // Keep the phone keyboard open: do not take focus.
+    b.addEventListener('pointerdown', (e) => e.preventDefault());
+    b.addEventListener('click', () => {
+      if (seq === 'ctrl') { S.ctrl = !S.ctrl; renderKeyStates(); return; }
+      if (seq === 'alt') { S.alt = !S.alt; renderKeyStates(); return; }
+      sendKeys(applySticky(seq));
+    });
+    box.append(b);
+  });
+}
+
+function renderKeyStates() {
+  for (const b of $('keys').querySelectorAll('[data-sticky]')) b.classList.toggle('on', b.dataset.sticky === 'ctrl' ? S.ctrl : S.alt);
+}
+
+async function sendTyped(ev) {
+  ev.preventDefault();
+  const ta = $('type');
+  const text = ta.value;
+  if (!S.current) return;
+  try {
+    await api('/api/paste', { session: S.current, text, enter: true });
+    ta.value = '';
+    autoGrow();
+  } catch (e) {
+    if (!(e instanceof AuthError)) toast(e.message);
+  }
+}
+
+function autoGrow() {
+  const ta = $('type');
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, window.innerHeight * 0.3) + 'px';
+}
+
+// Swipe left/right: next/previous tab. Pinch: font size. Double-tap: fit.
+// Pull down at the top: scroll-back view.
+function setupGestures() {
+  const wrap = $('t-wrap');
+  let start = null, pinch = null, lastTap = 0;
+  const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  wrap.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) { pinch = { d: dist(e.touches), s: S.scale }; start = null; return; }
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      start = { x: t.clientX, y: t.clientY, at: Date.now(), top: wrap.scrollTop, canX: wrap.scrollWidth <= wrap.clientWidth + 2 };
+    }
+  }, { passive: true });
+  wrap.addEventListener('touchmove', (e) => {
+    if (pinch && e.touches.length === 2) {
+      e.preventDefault();
+      S.scale = Math.min(4, Math.max(0.5, pinch.s * dist(e.touches) / pinch.d));
+      layoutTerm();
+    }
+  }, { passive: false });
+  wrap.addEventListener('touchend', (e) => {
+    if (pinch) {
+      if (e.touches.length === 0) { store.set('gt.scale', S.scale); pinch = null; if (S.fit) layoutTerm(); }
+      return;
+    }
+    if (!start || e.changedTouches.length !== 1) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - start.x, dy = t.clientY - start.y, dt = Date.now() - start.at;
+    const s0 = start;
+    start = null;
+    if (Math.abs(dx) < 10 && Math.abs(dy) < 10 && dt < 300) {
+      if (Date.now() - lastTap < 320) { S.scale = 1; store.set('gt.scale', 1); layoutTerm(); lastTap = 0; } else lastTap = Date.now();
+      return;
+    }
+    if (dt > 700) return;
+    if (s0.canX && Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) { step(dx < 0 ? 1 : -1); return; }
+    if (dy > 80 && Math.abs(dy) > 2 * Math.abs(dx) && s0.top <= 0) openHistory();
+  });
+}
+
+function step(dir) {
+  const list = S.order;
+  if (list.length < 2 || !S.current) return;
+  const i = list.findIndex((t) => t.session === S.current);
+  const n = list[(i + dir + list.length) % list.length];
+  openTerm(n.session);
+  toast(`${baseName(n.cwd)}${n.command ? '  ▸ ' + n.command : ''}`, 1200);
+}
+
+// ---------- scroll-back (ANSI → HTML, no innerHTML) ----------
+
+const PAL = ['#171421', '#c01c28', '#26a269', '#a2734c', '#12488b', '#a347ba', '#2aa1b3', '#d0cfcc',
+  '#5e5c64', '#f66151', '#33da7a', '#e9ad0c', '#2a7bde', '#c061cb', '#33c7de', '#ffffff'];
+function xcolor(n) {
+  if (n < 16) return PAL[n];
+  if (n < 232) { const v = [0, 95, 135, 175, 215, 255]; n -= 16; return `rgb(${v[Math.floor(n / 36)]},${v[Math.floor(n / 6) % 6]},${v[n % 6]})`; }
+  const g = 8 + (n - 232) * 10;
+  return `rgb(${g},${g},${g})`;
+}
+
+function ansiToNodes(text) {
+  const frag = document.createDocumentFragment();
+  let st = {};
+  const re = /\x1b\[([0-9;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x1b\[[0-9;?]*[A-Za-z]/g;
+  let last = 0, m;
+  const push = (s) => {
+    if (!s) return;
+    if (!st.fg && !st.bg && !st.b && !st.i && !st.u && !st.d && !st.inv) { frag.append(document.createTextNode(s)); return; }
+    const span = document.createElement('span');
+    span.textContent = s;
+    let fg = st.fg, bg = st.bg;
+    if (st.inv) { [fg, bg] = [bg || '#1e1e1e', fg || '#f0eff4']; }
+    if (fg) span.style.color = fg;
+    if (bg) span.style.background = bg;
+    if (st.b) span.style.fontWeight = 'bold';
+    if (st.i) span.style.fontStyle = 'italic';
+    if (st.u) span.style.textDecoration = 'underline';
+    if (st.d) span.style.opacity = '0.7';
+    frag.append(span);
+  };
+  while ((m = re.exec(text))) {
+    push(text.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[1] === undefined) continue;
+    const p = m[1] === '' ? [0] : m[1].split(/[;:]/).map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < p.length; i++) {
+      const c = p[i];
+      if (c === 0) st = {};
+      else if (c === 1) st.b = true;
+      else if (c === 2) st.d = true;
+      else if (c === 3) st.i = true;
+      else if (c === 4) st.u = true;
+      else if (c === 7) st.inv = true;
+      else if (c === 22) { st.b = false; st.d = false; }
+      else if (c === 23) st.i = false;
+      else if (c === 24) st.u = false;
+      else if (c === 27) st.inv = false;
+      else if (c >= 30 && c <= 37) st.fg = PAL[c - 30];
+      else if (c === 39) st.fg = null;
+      else if (c >= 40 && c <= 47) st.bg = PAL[c - 40];
+      else if (c === 49) st.bg = null;
+      else if (c >= 90 && c <= 97) st.fg = PAL[c - 82];
+      else if (c >= 100 && c <= 107) st.bg = PAL[c - 92];
+      else if ((c === 38 || c === 48) && p[i + 1] === 5) { const col = xcolor(p[i + 2] & 255); if (c === 38) st.fg = col; else st.bg = col; i += 2; }
+      else if ((c === 38 || c === 48) && p[i + 1] === 2) { const col = `rgb(${p[i + 2] & 255},${p[i + 3] & 255},${p[i + 4] & 255})`; if (c === 38) st.fg = col; else st.bg = col; i += 4; }
+    }
+  }
+  push(text.slice(last));
+  return frag;
+}
+
+let histPlain = '';
+async function openHistory() {
+  if (!S.current) return;
+  try {
+    const text = await api(`/api/history/${encodeURIComponent(S.current)}?lines=3000`);
+    histPlain = String(text).replace(/\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+    const pre = $('hist-text');
+    pre.textContent = '';
+    pre.append(ansiToNodes(String(text).replace(/\n+$/, '\n')));
+    $('hist').hidden = false;
+    pre.scrollTop = pre.scrollHeight;
+  } catch (e) {
+    if (!(e instanceof AuthError)) toast(e.message);
+  }
+}
+
+// ---------- notifications ----------
+
+function urlKey(b64) {
+  return new Uint8Array(b64u.dec(b64));
+}
+
+async function enableNotifications() {
+  if (!S.me || !S.me.pushKey) { toast('Notifications are turned off on the server'); return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    const ios = /iPhone|iPad/.test(navigator.userAgent);
+    toast(ios ? 'On iPhone: Share → Add to Home Screen, then open gridterm from there' : 'This browser cannot show notifications', 5000);
+    return;
+  }
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('Notifications are blocked for this site'); return; }
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlKey(S.me.pushKey) });
+    await api('/api/push/subscribe', { subscription: sub.toJSON() });
+    toast('Notifications on: you will hear when a pane needs you');
+    $('btn-notify').textContent = '🔔';
+  } catch (e) {
+    if (!(e instanceof AuthError)) toast('Could not turn on notifications: ' + e.message, 4000);
+  }
+}
+
+// ---------- start ----------
+
+function wire() {
+  $('btn-unlock').addEventListener('click', unlock);
+  $('lock-add').addEventListener('submit', addDevice);
+  $('btn-show-add').addEventListener('click', () => { $('lock-signin').hidden = true; $('lock-add').hidden = false; lockError(''); });
+  $('btn-show-signin').addEventListener('click', () => { $('lock-add').hidden = true; $('lock-signin').hidden = false; lockError(''); });
+  $('btn-lock').addEventListener('click', () => lockNow(true));
+  $('btn-notify').addEventListener('click', enableNotifications);
+  $('btn-back').addEventListener('click', backToList);
+  $('btn-mode').addEventListener('click', toggleControl);
+  $('btn-fit').addEventListener('click', toggleFit);
+  $('btn-hist').addEventListener('click', openHistory);
+  $('btn-hist-close').addEventListener('click', () => { $('hist').hidden = true; $('hist-text').textContent = ''; });
+  $('btn-hist-copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(histPlain); toast('Copied'); } catch (_) { toast('Copy failed: select the text instead'); }
+  });
+  $('typebar').addEventListener('submit', sendTyped);
+  $('type').addEventListener('input', autoGrow);
+  $('type').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('typebar').requestSubmit(); } });
+  buildKeys();
+  setupGestures();
+
+  // Ping while visible; lock after a while in the background.
+  setInterval(() => { if (!document.hidden) sendJSON({ t: 'ping' }); }, 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { S.hiddenAt = Date.now(); return; }
+    const away = S.hiddenAt ? (Date.now() - S.hiddenAt) / 1000 : 0;
+    S.hiddenAt = 0;
+    if (S.me && S.me.signedIn !== false && away > (S.me.lockSecs || 300) && $('lock').hidden) { lockNow(true); return; }
+    if (S.current && !S.ws && S.wsWanted) connect();
+    if ($('lock').hidden) poll();
+  });
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const s = e.data && e.data.open;
+      if (typeof s === 'string' && /^gt-[0-9a-f]{10}$/.test(s) && $('lock').hidden) openTerm(s);
+    });
+  }
+  window.addEventListener('hashchange', routeHash);
+  window.matchMedia('(min-width: 768px)').addEventListener('change', () => { if (!$('list').hidden) { stopGrid(); poll(); } });
+}
+
+function routeHash() {
+  const m = /^#s=(gt-[0-9a-f]{10})$/.exec(location.hash);
+  if (m && $('lock').hidden && S.current !== m[1]) openTerm(m[1]);
+}
+
+async function start() {
+  try {
+    S.me = await api('/api/me');
+  } catch (e) {
+    show('lock');
+    lockError(e.message);
+    return;
+  }
+  if (!S.me.signedIn) { showLock(); return; }
+  S.csrf = S.me.csrf;
+  lockError('');
+  show('list');
+  startPolling();
+  if ('serviceWorker' in navigator && 'Notification' in window && Notification.permission === 'granted') {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  } else {
+    $('btn-notify').textContent = '🔕';
+  }
+  await poll();
+  routeHash();
+}
+
+trackViewport();
+wire();
+start();

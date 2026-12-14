@@ -20,6 +20,10 @@ serde_json = "1"
 toml = "0.9"
 libc = "0.2"
 
+[workspace]
+members = [".", "remote"]
+default-members = ["."]
+
 [profile.dev]
 debug = "line-tables-only"
 

@@ -35,6 +35,11 @@ pub struct Win {
     close_confirmed: Cell<bool>,
     header: RefCell<Option<gtk::HeaderBar>>,
     font: pango::FontDescription,
+    /// tmux config path when tabs run in tmux (`[remote] tmux = true`).
+    pub tmux_conf: Option<std::path::PathBuf>,
+    remote_on: Cell<Option<bool>>,
+    remote_button: RefCell<Option<gtk::ToggleButton>>,
+    last_status: RefCell<String>,
     colors: (gdk::RGBA, gdk::RGBA, Option<gdk::RGBA>, Vec<gdk::RGBA>),
 }
 
@@ -73,9 +78,24 @@ impl Win {
             cfg.cursor.as_deref().map(|c| rgba(c, "#ffffff")),
             cfg.palette.iter().map(|c| rgba(c, "#888888")).collect(),
         );
+        let mut tmux_warning = None;
+        let tmux_conf = if cfg.tmux {
+            if crate::tmux::available() {
+                Some(crate::tmux::write_conf(&crate::session::state_dir(), cfg.scrollback))
+            } else {
+                tmux_warning = Some("[remote] tmux = true, but tmux is not installed (sudo apt install tmux). Tabs run without tmux.".to_string());
+                None
+            }
+        } else {
+            None
+        };
         let win = Rc::new(Win {
             window,
             host,
+            tmux_conf,
+            remote_on: Cell::new(None),
+            remote_button: RefCell::new(None),
+            last_status: RefCell::new(String::new()),
             font: pango::FontDescription::from_string(&cfg.font),
             cfg,
             panes: RefCell::new(Vec::new()),
@@ -101,6 +121,9 @@ impl Win {
         win.install_keys();
         win.install_close_handler();
         win.install_timers();
+        if win.tmux_conf.is_some() {
+            crate::remote::watch_clipboard(&win.window);
+        }
 
         let start_dir = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -121,6 +144,7 @@ impl Win {
 
         let mut warnings = win.cfg.warnings.clone();
         warnings.extend(warn);
+        warnings.extend(tmux_warning);
         if !win.session.writable() {
             warnings.push(format!("Session \"{}\" is open in another window; this window's layout will not be saved.", win.session.name));
         }
@@ -152,6 +176,7 @@ impl Win {
             .gt-tab.gt-tab-active {{ color: {fg}; background: alpha({fg}, 0.10); border-bottom-color: {accent}; }}
             .gt-tab.gt-tab-attention {{ border-bottom-color: {attn}; background: alpha({attn}, 0.25); }}
             .gt-badge {{ font-size: 0.8em; font-weight: bold; color: {bg}; background: {accent}; border-radius: 3px; padding: 0 4px; }}
+            .gt-badge-remote {{ background: #2a7bde; color: #ffffff; margin-left: 4px; }}
             paned > separator {{ min-width: 3px; min-height: 3px; background: alpha({fg}, 0.08); }}
             paned > separator:hover {{ background: {accent}; }}
             .gt-pane *:drop(active) {{ box-shadow: none; outline: none; }}
@@ -322,10 +347,10 @@ impl Win {
         }
     }
 
-    fn create_pane(self: &Rc<Self>, tabs: &[String], active: usize) -> Rc<Pane> {
+    fn create_pane(self: &Rc<Self>, tabs: &[String], sessions: &[String], active: usize) -> Rc<Pane> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        let p = Pane::new(self, id, tabs, active);
+        let p = Pane::new(self, id, tabs, sessions, active);
         self.panes.borrow_mut().push(p.clone());
         p
     }
@@ -377,7 +402,7 @@ impl Win {
                     } else {
                         vec![st.cwd.clone().unwrap_or_else(|| fallback.to_string())]
                     };
-                    self.create_pane(&tabs, st.active)
+                    self.create_pane(&tabs, &st.sessions, st.active)
                 });
                 placed.push(pane.clone());
                 pane.root.clone().upcast()
@@ -411,7 +436,7 @@ impl Win {
             }
         } else {
             let pane = self.pane_by_widget(w)?;
-            Some(Node::Pane(PaneState { tabs: pane.tab_cwds(), active: pane.active.get(), cwd: None }))
+            Some(Node::Pane(PaneState { tabs: pane.tab_cwds(), sessions: pane.tab_sessions(), active: pane.active.get(), cwd: None }))
         }
     }
 
@@ -516,7 +541,7 @@ impl Win {
         self.unzoom();
         let Some(pane) = self.focused_pane() else { return };
         let cwd = pane.active_tab().map(|t| t.cwd()).unwrap_or_else(crate::procinfo::home);
-        let newp = self.create_pane(&[cwd], 0);
+        let newp = self.create_pane(&[cwd], &[], 0);
         let w: gtk::Widget = pane.root.clone().upcast();
         let paned = Self::new_paned(horizontal);
         self.replace(&w, paned.upcast_ref());
@@ -529,7 +554,7 @@ impl Win {
     fn new_tab(self: &Rc<Self>) {
         let Some(pane) = self.focused_pane() else { return };
         let cwd = pane.active_tab().map(|t| t.cwd()).unwrap_or_else(crate::procinfo::home);
-        let tab = Tab::new(self, pane.id, &cwd);
+        let tab = Tab::new(self, pane.id, &cwd, None);
         pane.adopt_tab(tab, true);
     }
 
@@ -550,6 +575,9 @@ impl Win {
         let Some(pane) = self.pane(tab.pane_id.get()) else { return };
         let Some(idx) = pane.index_of(tab) else { return };
         pane.take_tab(idx);
+        if let Some(s) = &tab.session {
+            crate::tmux::kill(s);
+        }
         if pane.tabs.borrow().is_empty() {
             self.close_pane(pane.id, false);
         } else if self.focused.get() == pane.id {
@@ -594,6 +622,11 @@ impl Win {
                 v.into_iter().next()
             })
         });
+        for t in pane.tabs.borrow().iter() {
+            if let Some(s) = &t.session {
+                crate::tmux::kill(s);
+            }
+        }
         self.remove_from_tree(&pane);
         self.panes.borrow_mut().retain(|p| p.id != id);
         drop(pane);
@@ -829,6 +862,19 @@ impl Win {
                     self.window.fullscreen();
                 }
             }
+            Action::RemotePrivate => {
+                if let Some(t) = tab() {
+                    if t.session.is_some() {
+                        t.set_private(!t.private.get());
+                        if let Some(p) = self.focused_pane() {
+                            p.update_labels();
+                        }
+                    } else {
+                        dialogs::message(self, "Remote access", "This tab does not run in tmux. Set [remote] tmux = true in config.toml, then open a new tab.");
+                    }
+                }
+            }
+            Action::Remote => self.toggle_remote(),
             Action::Help => dialogs::help(self),
         }
     }
@@ -896,6 +942,29 @@ impl Win {
             }
         });
         hb.pack_end(&full);
+        if self.tmux_conf.is_some() {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(&gtk::Image::from_icon_name("network-wireless-symbolic"));
+            content.append(&gtk::Label::new(Some("Remote")));
+            let rb = gtk::ToggleButton::new();
+            rb.set_child(Some(&content));
+            rb.set_tooltip_text(Some("Remote access on / off (gridterm-remote and its Cloudflare tunnel)"));
+            rb.set_focus_on_click(false);
+            rb.set_sensitive(false);
+            let w = Rc::downgrade(self);
+            rb.connect_clicked(move |b| {
+                if let Some(win) = w.upgrade() {
+                    // The button shows the service state, not the click.
+                    let want = b.is_active();
+                    b.set_active(win.remote_on.get().unwrap_or(false));
+                    if want != win.remote_on.get().unwrap_or(false) {
+                        win.toggle_remote();
+                    }
+                }
+            });
+            hb.pack_start(&rb);
+            *self.remote_button.borrow_mut() = Some(rb);
+        }
         self.window.set_titlebar(Some(&hb));
         *self.header.borrow_mut() = Some(hb);
         // The title bar disappears in full screen; it comes back on leaving it.
@@ -964,6 +1033,7 @@ impl Win {
             win.save_session();
             let busy: Vec<String> = win.panes.borrow().iter().flat_map(|p| p.busy()).collect();
             if busy.is_empty() || !win.cfg.confirm_close {
+                win.end_sessions();
                 return glib::Propagation::Proceed;
             }
             let me = win.clone();
@@ -973,6 +1043,7 @@ impl Win {
                 &format!("Still running: {}. They will be stopped.", busy.join(", ")),
                 "Close Window",
                 move || {
+                    me.end_sessions();
                     me.close_confirmed.set(true);
                     me.window.close();
                 },
@@ -1000,6 +1071,13 @@ impl Win {
                     p.refresh();
                 }
                 win.update_title();
+                if win.tmux_conf.is_some() {
+                    win.write_remote_status();
+                    win.update_remote_badges();
+                }
+            }
+            if win.tmux_conf.is_some() && n.is_multiple_of(6) {
+                win.poll_remote_state();
             }
             if n.is_multiple_of(60) {
                 win.save_session();
@@ -1015,6 +1093,117 @@ impl Win {
                         t.set_attention(&win, false);
                     }
                 }
+            }
+        });
+    }
+
+    // ---------- remote access (tmux mode) ----------
+
+    /// The window is closing for good: end its tmux sessions too.
+    fn end_sessions(&self) {
+        for p in self.panes.borrow().iter() {
+            for t in p.tabs.borrow().iter() {
+                if let Some(s) = &t.session {
+                    crate::tmux::kill(s);
+                }
+            }
+        }
+        crate::remote::remove_status(&self.session.name);
+    }
+
+    fn status_node(&self, w: &gtk::Widget) -> Option<serde_json::Value> {
+        use serde_json::json;
+        if let Some(p) = w.downcast_ref::<gtk::Paned>() {
+            let horizontal = p.orientation() == gtk::Orientation::Horizontal;
+            let size = if horizontal { p.width() } else { p.height() };
+            let ratio = if size > 0 { (p.position() as f64 / size as f64).clamp(0.05, 0.95) } else { 0.5 };
+            let a = p.start_child().and_then(|c| self.status_node(&c));
+            let b = p.end_child().and_then(|c| self.status_node(&c));
+            return match (a, b) {
+                (Some(a), Some(b)) => Some(json!({"split": if horizontal { "h" } else { "v" }, "ratio": ratio, "a": a, "b": b})),
+                (a, b) => a.or(b),
+            };
+        }
+        let pane = self.pane_by_widget(w)?;
+        let tabs: Vec<serde_json::Value> = pane
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| {
+                let s = t.session.as_ref()?;
+                let i = t.info.borrow();
+                Some(json!({
+                    "session": s,
+                    "cwd": crate::procinfo::tildify(&i.cwd),
+                    "branch": i.branch,
+                    "command": i.command,
+                    "title": i.title,
+                    "attention": t.attention.get(),
+                    "private": t.private.get(),
+                }))
+            })
+            .collect();
+        Some(json!({"pane": pane.id, "active": pane.active.get(), "focused": pane.id == self.focused.get(), "tabs": tabs}))
+    }
+
+    /// Tell gridterm-remote what this window shows (written when it changes).
+    fn write_remote_status(&self) {
+        let Some(root) = self.tree_root() else { return };
+        let Some(layout) = self.status_node(&root) else { return };
+        let v = serde_json::json!({
+            "version": 1,
+            "pid": std::process::id(),
+            "window": self.session.name,
+            "layout": layout,
+        });
+        let text = v.to_string();
+        if *self.last_status.borrow() != text {
+            crate::remote::write_status(&self.session.name, &text);
+            *self.last_status.borrow_mut() = text;
+        }
+    }
+
+    fn update_remote_badges(&self) {
+        let viewers = crate::remote::viewers();
+        for p in self.panes.borrow().iter() {
+            let mut who: Vec<String> = Vec::new();
+            for t in p.tabs.borrow().iter() {
+                if let Some(v) = t.session.as_ref().and_then(|s| viewers.get(s)) {
+                    who.extend(v.iter().cloned());
+                }
+            }
+            p.set_remote_badge(&who);
+        }
+    }
+
+    fn poll_remote_state(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        crate::remote::service_active(move |on| {
+            if let Some(win) = w.upgrade() {
+                win.remote_on.set(on);
+                if let Some(b) = win.remote_button.borrow().as_ref() {
+                    b.set_sensitive(on.is_some());
+                    b.set_active(on.unwrap_or(false));
+                    if on.is_none() {
+                        b.set_tooltip_text(Some("Remote access is not installed (see docs/remote.md)"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn toggle_remote(self: &Rc<Self>) {
+        let Some(on) = self.remote_on.get() else {
+            dialogs::message(self, "Remote access", "gridterm-remote is not installed. See docs/remote.md.");
+            return;
+        };
+        let w = Rc::downgrade(self);
+        crate::remote::set_service(!on, move |err| {
+            if let Some(win) = w.upgrade() {
+                if let Some(e) = err {
+                    dialogs::message(&win, "Remote access", &e);
+                }
+                win.poll_remote_state();
             }
         });
     }

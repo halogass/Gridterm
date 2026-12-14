@@ -1,0 +1,13 @@
+# Copy to ~/.config/gridterm/cloudflared.yml and fill in the three
+# placeholders (see docs/remote.md, step 3).
+tunnel: TUNNEL-ID
+credentials-file: /home/YOU/.cloudflared/TUNNEL-ID.json
+
+ingress:
+  # Only this host name reaches gridterm-remote, which listens on
+  # 127.0.0.1 and refuses any other Host. Protect it with a Cloudflare
+  # Access application before you start the tunnel.
+  - hostname: term.example.com
+    service: http://127.0.0.1:7681
+  # Everything else gets a 404.
+  - service: http_status:404

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1e1e1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="gridterm">
+<title>gridterm</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/app.css">
+<script src="/vendor/xterm.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="app">
+  <div id="banner" hidden></div>
+
+  <section id="lock" class="screen" hidden>
+    <div class="lock-card">
+      <img src="/icon.svg" alt="" width="64" height="64">
+      <h1>gridterm</h1>
+      <p class="muted" id="lock-email"></p>
+      <div id="lock-signin" hidden>
+        <button id="btn-unlock" class="primary big">Unlock with passkey</button>
+        <button id="btn-show-add" class="link">Add this device instead</button>
+      </div>
+      <form id="lock-add" hidden autocomplete="off">
+        <p>To add this device, run <code>gridterm-remote enrol</code> on your PC and type the code here.</p>
+        <label>One-time code <input id="add-code" inputmode="text" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="16" placeholder="ABCDE-FGH23" required></label>
+        <label>Name for this device <input id="add-label" maxlength="60" autocorrect="off"></label>
+        <button type="submit" class="primary big">Add this device</button>
+        <button type="button" id="btn-show-signin" class="link" hidden>I already have a passkey</button>
+      </form>
+      <p id="lock-error" class="error" role="alert"></p>
+      <a class="link small" href="/cdn-cgi/access/logout">Sign out of Cloudflare</a>
+    </div>
+  </section>
+
+  <section id="list" class="screen" hidden>
+    <header class="bar">
+      <img src="/icon.svg" alt="" width="24" height="24">
+      <h1>gridterm</h1>
+      <span class="spacer"></span>
+      <button id="btn-notify" class="icon" title="Notifications" aria-label="Notifications">🔔</button>
+      <button id="btn-lock" class="icon" title="Lock" aria-label="Lock">🔒</button>
+    </header>
+    <div id="cards" class="cards"></div>
+    <div id="grid" class="grid" hidden></div>
+    <p id="empty" class="muted center" hidden>No gridterm tabs to show.<br>Is gridterm open with <code>[remote] tmux = true</code>?</p>
+  </section>
+
+  <section id="term" class="screen" hidden>
+    <header class="bar">
+      <button id="btn-back" class="icon" aria-label="Back">←</button>
+      <div class="title"><div id="t-title"></div><div id="t-sub" class="muted small"></div></div>
+      <button id="btn-hist" class="icon" title="Scroll back" aria-label="Scroll back">⇡</button>
+      <button id="btn-fit" class="chip" hidden>Fit</button>
+      <button id="btn-mode" class="chip">Take control</button>
+    </header>
+    <div id="t-wrap"><div id="t-box"></div></div>
+    <div id="controls" hidden>
+      <div id="keys" class="keys"></div>
+      <form id="typebar" autocomplete="off">
+        <textarea id="type" rows="1" placeholder="Type or dictate, then Send" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send"></textarea>
+        <button type="submit" class="primary">Send</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="hist" class="overlay" hidden>
+    <header class="bar">
+      <button id="btn-hist-close" class="icon" aria-label="Close">✕</button>
+      <div class="title">Scroll back</div>
+      <button id="btn-hist-copy" class="chip">Copy all</button>
+    </header>
+    <pre id="hist-text"></pre>
+  </section>
+
+  <div id="toast" role="status" hidden></div>
+</div>
+</body>
+</html>

@@ -2,6 +2,7 @@
 # Build gridterm and install it for the current user.
 #   ./install.sh                     binary, icon and app-menu entry
 #   ./install.sh --desktop-shortcut  same, plus a launcher on the Desktop
+#   ./install.sh --remote            same, plus remote access (docs/remote.md)
 #   BINDIR=~/bin ./install.sh        put the binary somewhere else
 #   ./install.sh --uninstall         remove it again
 set -eu
@@ -12,6 +13,8 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPDIR="$DATA/applications"
 ICONDIR="$DATA/icons/hicolor/scalable/apps"
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+UNITDIR="$CONF/systemd/user"
 cd "$(dirname "$0")"
 
 refresh() {
@@ -20,9 +23,14 @@ refresh() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$BINDIR/gridterm" "$APPDIR/$APP_ID.desktop" "$ICONDIR/$APP_ID.svg" "$DESKTOP_DIR/$APP_ID.desktop"
+    if [ -f "$UNITDIR/gridterm-remote.service" ]; then
+        systemctl --user disable --now gridterm-tunnel.service gridterm-remote.service >/dev/null 2>&1 || true
+        rm -f "$UNITDIR/gridterm-remote.service" "$UNITDIR/gridterm-tunnel.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f "$BINDIR/gridterm" "$BINDIR/gridterm-remote" "$APPDIR/$APP_ID.desktop" "$ICONDIR/$APP_ID.svg" "$DESKTOP_DIR/$APP_ID.desktop"
     refresh
-    echo "Removed gridterm. Your config (~/.config/gridterm) and layouts were kept."
+    echo "Removed gridterm. Your config (~/.config/gridterm), layouts and passkeys were kept."
     exit 0
 fi
 
@@ -33,11 +41,18 @@ if [ -f Cargo.toml ]; then
         echo "    sudo apt install libgtk-4-dev libvte-2.91-gtk4-dev" >&2
         exit 1
     fi
-    cargo build --release
-    BIN=target/release/gridterm
+    if [ "${1:-}" = "--remote" ]; then
+        cargo build --release --workspace
+    else
+        cargo build --release
+    fi
+    # Honours CARGO_TARGET_DIR and build.target-dir in cargo's config.
+    TARGET="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+    BIN="${TARGET:-target}/release/gridterm"
 else
     # Release package: use the prebuilt binary next to this script.
     BIN=./gridterm
+    TARGET=.
     if [ ! -x "$BIN" ]; then
         echo "No gridterm binary found next to install.sh." >&2
         exit 1
@@ -63,4 +78,27 @@ if [ "${1:-}" = "--desktop-shortcut" ]; then
     # GNOME's desktop icons only launch files marked as trusted.
     command -v gio >/dev/null 2>&1 && gio set "$DESKTOP_DIR/$APP_ID.desktop" metadata::trusted true 2>/dev/null || true
     echo "Added a launcher to $DESKTOP_DIR."
+fi
+
+if [ "${1:-}" = "--remote" ]; then
+    RBIN="$(dirname "$BIN")/gridterm-remote"
+    if [ ! -x "$RBIN" ]; then
+        echo "No gridterm-remote binary found ($RBIN)." >&2
+        exit 1
+    fi
+    command -v tmux >/dev/null 2>&1 || echo "Note: remote access needs tmux:  sudo apt install tmux" >&2
+    command -v cloudflared >/dev/null 2>&1 || echo "Note: the tunnel needs cloudflared (see docs/remote.md, step 3)." >&2
+    install -m 755 "$RBIN" "$BINDIR/gridterm-remote"
+    mkdir -p "$UNITDIR" "$CONF/gridterm"
+    sed "s|@BINDIR@|$BINDIR|" data/remote/gridterm-remote.service > "$UNITDIR/gridterm-remote.service"
+    install -m 644 data/remote/gridterm-tunnel.service "$UNITDIR/gridterm-tunnel.service"
+    install -m 644 data/remote/cloudflared.example.yml "$CONF/gridterm/cloudflared.example.yml"
+    if [ ! -f "$CONF/gridterm/remote.toml" ]; then
+        (umask 077; "$BINDIR/gridterm-remote" example-config > "$CONF/gridterm/remote.toml")
+        echo "Wrote $CONF/gridterm/remote.toml: fill it in (docs/remote.md, step 2)."
+    fi
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    echo "Installed $BINDIR/gridterm-remote and its systemd user units (not started)."
+    echo "Next: docs/remote.md. Then set  [remote] tmux = true  in ~/.config/gridterm/config.toml"
+    echo "and use the Remote button in gridterm's header bar to turn it on and off."
 fi

@@ -24,6 +24,9 @@ pub struct PaneState {
     /// Working folder of each tab (empty: one tab in `cwd` or the default).
     #[serde(default)]
     pub tabs: Vec<String>,
+    /// tmux session of each tab (tmux mode), in the same order as `tabs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
     #[serde(default)]
     pub active: usize,
     /// Start folder for a fresh pane (from a preset).

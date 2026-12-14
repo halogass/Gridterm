@@ -6,7 +6,9 @@ mod dialogs;
 mod layout;
 mod pane;
 mod procinfo;
+mod remote;
 mod session;
+mod tmux;
 mod window;
 
 use gtk::gio;

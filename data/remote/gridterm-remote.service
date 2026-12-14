@@ -1,0 +1,18 @@
+# gridterm remote access: the web server (listens on 127.0.0.1 only).
+# Installed by `./install.sh --remote`; started and stopped by gridterm's
+# Remote button. See docs/remote.md.
+[Unit]
+Description=gridterm remote access (web server)
+Documentation=https://github.com/halogass/Gridterm/blob/main/docs/remote.md
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/gridterm-remote serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+# No PrivateTmp: tmux keeps its socket in /tmp/tmux-UID.
+
+[Install]
+WantedBy=default.target

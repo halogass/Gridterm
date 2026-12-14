@@ -3,6 +3,7 @@
 
 use crate::config::Action;
 use crate::procinfo as pi;
+use crate::tmux;
 use crate::window::Win;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
@@ -43,13 +44,20 @@ pub struct Tab {
     pub info: RefCell<TabInfo>,
     start_cwd: String,
     win: Weak<Win>,
+    /// tmux session this tab runs in (tmux mode only).
+    pub session: Option<String>,
+    /// Shell pid inside the tmux session, found once the session exists.
+    inner_pid: Cell<i32>,
+    pid_tries: Cell<u32>,
+    /// Hidden from remote access.
+    pub private: Cell<bool>,
 }
 
 const URL_REGEX: &str = r#"(?:https?|ftp|file)://[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}]"#;
 const PCRE2_MULTILINE: u32 = 0x0000_0400;
 
 impl Tab {
-    pub fn new(win: &Rc<Win>, pane_id: u32, cwd: &str) -> Rc<Tab> {
+    pub fn new(win: &Rc<Win>, pane_id: u32, cwd: &str, session: Option<String>) -> Rc<Tab> {
         let cwd = pi::expand_dir(cwd);
         let term = vte4::Terminal::new();
         term.set_hexpand(true);
@@ -63,7 +71,7 @@ impl Tab {
             let tag = term.match_add_regex(&re, 0);
             term.match_set_cursor_name(tag, "pointer");
         }
-        term.set_context_menu_model(Some(&context_menu()));
+        term.set_context_menu_model(Some(&context_menu(win.tmux_conf.is_some())));
 
         let label = gtk::Label::new(Some(&pi::basename(&cwd)));
         label.set_max_width_chars(20);
@@ -87,6 +95,10 @@ impl Tab {
             info: RefCell::new(TabInfo { cwd: cwd.clone(), ..Default::default() }),
             start_cwd: cwd.clone(),
             win: Rc::downgrade(win),
+            session: win.tmux_conf.as_ref().map(|_| session.filter(|s| tmux::valid_name(s)).unwrap_or_else(tmux::new_name)),
+            inner_pid: Cell::new(0),
+            pid_tries: Cell::new(0),
+            private: Cell::new(false),
         });
         tab.connect_signals();
         tab.spawn(&win.cfg.shell, &cwd);
@@ -96,12 +108,17 @@ impl Tab {
     fn spawn(self: &Rc<Self>, shell: &str, cwd: &str) {
         let weak = Rc::downgrade(self);
         let shell_owned = shell.to_string();
+        let argv: Vec<String> = match (&self.session, self.win.upgrade().and_then(|w| w.tmux_conf.clone())) {
+            (Some(name), Some(conf)) => tmux::argv(&conf, name, cwd, shell),
+            _ => vec![shell.to_string()],
+        };
+        let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
         self.term.spawn_async(
             vte4::PtyFlags::DEFAULT,
             Some(cwd),
-            &[shell],
+            &argv,
             &["TERM_PROGRAM=gridterm"],
-            glib::SpawnFlags::DEFAULT,
+            glib::SpawnFlags::SEARCH_PATH,
             || {},
             -1,
             None::<&gio::Cancellable>,
@@ -257,14 +274,38 @@ impl Tab {
         self.term.add_controller(target);
     }
 
+    /// Pid of the shell: the spawned one, or the one inside the tmux session.
+    fn shell_pid(&self) -> i32 {
+        let Some(name) = &self.session else { return self.pid.get() };
+        if self.inner_pid.get() <= 0 && self.pid.get() > 0 && self.pid_tries.get() < 120 {
+            self.pid_tries.set(self.pid_tries.get() + 1);
+            if let Some(p) = tmux::pane_pid(name) {
+                self.inner_pid.set(p);
+                self.private.set(tmux::is_private(name));
+            }
+        }
+        self.inner_pid.get()
+    }
+
     fn fg_pgrp(&self) -> Option<i32> {
+        if self.session.is_some() {
+            let pid = self.shell_pid();
+            return if pid > 0 { tmux::tpgid(pid) } else { None };
+        }
         let pty = self.term.pty()?;
         pi::foreground_pgrp(pty.fd())
     }
 
+    pub fn set_private(&self, on: bool) {
+        if let Some(name) = &self.session {
+            tmux::set_private(name, on);
+            self.private.set(on);
+        }
+    }
+
     /// Something other than the idle shell is running.
     pub fn busy(&self) -> Option<String> {
-        let pid = self.pid.get();
+        let pid = self.shell_pid();
         if pid <= 0 {
             return None;
         }
@@ -273,7 +314,7 @@ impl Tab {
     }
 
     pub fn cwd(&self) -> String {
-        let pid = self.pid.get();
+        let pid = self.shell_pid();
         let from_proc = self
             .fg_pgrp()
             .and_then(pi::cwd_of)
@@ -282,7 +323,7 @@ impl Tab {
     }
 
     pub fn refresh_info(&self) {
-        let pid = self.pid.get();
+        let pid = self.shell_pid();
         let fg = self.fg_pgrp();
         let cwd = self.cwd();
         let command = match fg {
@@ -295,7 +336,9 @@ impl Tab {
             .term
             .window_title()
             .map(|s| s.to_string())
-            .filter(|s| !s.is_empty() && !(!user.is_empty() && s.starts_with(&format!("{user}@"))));
+            .filter(|s| !s.is_empty() && !(!user.is_empty() && s.starts_with(&format!("{user}@"))))
+            // tmux's default pane title is the host name.
+            .filter(|s| self.session.is_none() || s.as_str() != pi::hostname());
         let branch = pi::git_branch(&cwd);
         *self.info.borrow_mut() = TabInfo { cwd, branch, command, title };
         let label = {
@@ -360,7 +403,7 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-fn context_menu() -> gio::Menu {
+fn context_menu(tmux_mode: bool) -> gio::Menu {
     let m = gio::Menu::new();
     let s1 = gio::Menu::new();
     s1.append(Some("Copy"), Some("pane.copy"));
@@ -373,6 +416,11 @@ fn context_menu() -> gio::Menu {
     s2.append(Some("Zoom / Unzoom"), Some("pane.zoom"));
     s2.append(Some("Full Screen On / Off"), Some("pane.fullscreen"));
     m.append_section(None, &s2);
+    if tmux_mode {
+        let s4 = gio::Menu::new();
+        s4.append(Some("Hide / Show in Remote Access"), Some("pane.private"));
+        m.append_section(None, &s4);
+    }
     let s3 = gio::Menu::new();
     s3.append(Some("Close Tab"), Some("pane.close-tab"));
     s3.append(Some("Close Pane"), Some("pane.close-pane"));
@@ -386,6 +434,7 @@ pub struct Pane {
     tabstrip: gtk::Box,
     info: gtk::Label,
     zoom_badge: gtk::Label,
+    remote_badge: gtk::Label,
     stack: gtk::Stack,
     catcher: gtk::DrawingArea,
     zone: Rc<Cell<Zone>>,
@@ -404,7 +453,7 @@ fn title_button(label: &str, tip: &str) -> gtk::Button {
 }
 
 impl Pane {
-    pub fn new(win: &Rc<Win>, id: u32, tab_cwds: &[String], active: usize) -> Rc<Pane> {
+    pub fn new(win: &Rc<Win>, id: u32, tab_cwds: &[String], sessions: &[String], active: usize) -> Rc<Pane> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("gt-pane");
         root.set_hexpand(true);
@@ -422,9 +471,14 @@ impl Pane {
         let zoom_badge = gtk::Label::new(Some("ZOOM"));
         zoom_badge.add_css_class("gt-badge");
         zoom_badge.set_visible(false);
+        let remote_badge = gtk::Label::new(Some("REMOTE"));
+        remote_badge.add_css_class("gt-badge");
+        remote_badge.add_css_class("gt-badge-remote");
+        remote_badge.set_visible(false);
         titlebar.append(&tabstrip);
         titlebar.append(&info);
         titlebar.append(&zoom_badge);
+        titlebar.append(&remote_badge);
         let b_tab = title_button("+", "New tab here (Ctrl+Shift+T)");
         let b_right = title_button("◫", "Split right (Ctrl+Shift+D)");
         let b_down = title_button("⊟", "Split down (Ctrl+Shift+E)");
@@ -453,6 +507,7 @@ impl Pane {
             tabstrip,
             info,
             zoom_badge,
+            remote_badge,
             stack,
             catcher,
             zone: Rc::new(Cell::new(Zone::None)),
@@ -462,8 +517,8 @@ impl Pane {
         });
 
         let cwds: Vec<String> = if tab_cwds.is_empty() { vec![pi::home()] } else { tab_cwds.to_vec() };
-        for cwd in &cwds {
-            let tab = Tab::new(win, id, cwd);
+        for (i, cwd) in cwds.iter().enumerate() {
+            let tab = Tab::new(win, id, cwd, sessions.get(i).filter(|s| !s.is_empty()).cloned());
             pane.adopt_tab(tab, false);
         }
         pane.set_active(active.min(cwds.len() - 1));
@@ -495,6 +550,7 @@ impl Pane {
             ("fullscreen", Action::Fullscreen),
             ("close-tab", Action::CloseTab),
             ("close-pane", Action::ClosePane),
+            ("private", Action::RemotePrivate),
         ] {
             let a = gio::SimpleAction::new(name, None);
             let ww = Rc::downgrade(win);
@@ -744,6 +800,9 @@ impl Pane {
                 s.push_str(&format!(" · {title}"));
             }
         }
+        if t.private.get() {
+            s.push_str("   · hidden from remote");
+        }
         if self.info.text() != s {
             self.info.set_text(&s);
             self.info.set_tooltip_text(Some(&s));
@@ -766,8 +825,26 @@ impl Pane {
         }
     }
 
+    /// Shown while someone views or controls a tab of this pane remotely.
+    pub fn set_remote_badge(&self, who: &[String]) {
+        let on = !who.is_empty();
+        if self.remote_badge.is_visible() != on {
+            self.remote_badge.set_visible(on);
+        }
+        let tip = format!("Open remotely: {}", who.join(", "));
+        if on && self.remote_badge.tooltip_text().as_deref() != Some(tip.as_str()) {
+            self.remote_badge.set_tooltip_text(Some(&tip));
+        }
+    }
+
     pub fn set_zoom_badge(&self, on: bool) {
         self.zoom_badge.set_visible(on);
+    }
+
+    /// tmux session of each tab; empty when no tab uses tmux.
+    pub fn tab_sessions(&self) -> Vec<String> {
+        let v: Vec<String> = self.tabs.borrow().iter().map(|t| t.session.clone().unwrap_or_default()).collect();
+        if v.iter().all(|s| s.is_empty()) { Vec::new() } else { v }
     }
 
     pub fn tab_cwds(&self) -> Vec<String> {

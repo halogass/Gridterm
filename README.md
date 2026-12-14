@@ -72,6 +72,10 @@ busy and then go quiet, are highlighted until you look at them.
   layouts you had.
 - **Close safety**: it asks before closing a pane, tab or window in which
   something other than an idle shell is running.
+- **Remote access** (optional): open your terminals from a phone or another
+  computer through a Cloudflare Tunnel, behind Cloudflare Access and a
+  passkey. Watch them live, take control, and get a notification when a pane
+  needs you. See [docs/remote.md](docs/remote.md).
 - **Familiar look**: font, colours and scrollback come from your default GNOME
   Terminal profile, and you can override any of them.
 
@@ -117,6 +121,13 @@ cd gridterm
 
 Use `BINDIR=~/bin ./install.sh` to install somewhere else, and
 `./install.sh --uninstall` to remove it.
+
+### Remote access
+
+`./install.sh --remote` also installs `gridterm-remote`, the optional web
+server for using your terminals from a phone. It needs `tmux` and
+`cloudflared`. Setup takes about 15 minutes; follow
+[docs/remote.md](docs/remote.md).
 
 ## Usage
 

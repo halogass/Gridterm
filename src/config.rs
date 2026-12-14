@@ -20,6 +20,13 @@ struct RawConfig {
     ui: RawUi,
     keys: HashMap<String, KeySpec>,
     preset: Vec<GridPreset>,
+    remote: RawRemote,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawRemote {
+    tmux: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -94,6 +101,8 @@ pub enum Action {
     FontReset,
     NewWindow,
     Fullscreen,
+    RemotePrivate,
+    Remote,
     Help,
 }
 
@@ -123,6 +132,8 @@ impl Action {
         (Action::FontReset, "font_reset", &["<Ctrl><Shift>0", "<Ctrl><Shift>parenright", "<Ctrl>0"], "Reset font size"),
         (Action::NewWindow, "new_window", &["<Ctrl><Shift>n"], "New window (separate gridterm)"),
         (Action::Fullscreen, "fullscreen", &["F11", "<Ctrl><Shift>f"], "Full screen on / off (hides the title bar)"),
+        (Action::RemotePrivate, "remote_private", &[], "Hide / show the active tab in remote access (tmux mode)"),
+        (Action::Remote, "remote", &[], "Remote access on / off (tmux mode)"),
         (Action::Help, "help", &["<Ctrl><Shift>question", "<Ctrl><Shift>slash", "<Ctrl><Shift>F1"], "Show shortcuts"),
     ];
 }
@@ -148,6 +159,8 @@ pub struct Config {
     /// (action, keyval lowercased, modifiers)
     pub keys: Vec<(Action, u32, gtk::gdk::ModifierType)>,
     pub presets: Vec<GridPreset>,
+    /// Run each tab in its own tmux session (needed for remote access).
+    pub tmux: bool,
     pub warnings: Vec<String>,
 }
 
@@ -361,6 +374,7 @@ pub fn load() -> Config {
         header_bar: raw.ui.header_bar.unwrap_or(true),
         keys,
         presets,
+        tmux: raw.remote.tmux.unwrap_or(false),
         warnings,
     }
 }
@@ -392,6 +406,10 @@ pub const DEFAULT_CONFIG_TEXT: &str = r##"# gridterm configuration
 # busy_min_seconds = 2.0       # ...but only if it had been producing output this long
 # confirm_close = true         # ask before closing a pane/tab that runs something
 # header_bar = true            # title bar with Grid / Layouts / Save buttons
+
+[remote]
+# tmux = false                 # run each tab in its own tmux session: tabs survive a
+#                              # crash, and gridterm-remote can show them in a browser
 
 [keys]
 # Any action can be rebound; give one accelerator or a list. "" disables.

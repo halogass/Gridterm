@@ -1,0 +1,19 @@
+# gridterm remote access: the Cloudflare Tunnel to the web server.
+# Reads ~/.config/gridterm/cloudflared.yml (see cloudflared.example.yml).
+[Unit]
+Description=gridterm remote access (Cloudflare Tunnel)
+Documentation=https://github.com/halogass/Gridterm/blob/main/docs/remote.md
+After=network-online.target gridterm-remote.service
+BindsTo=gridterm-remote.service
+ConditionPathExists=%h/.config/gridterm/cloudflared.yml
+
+[Service]
+Type=simple
+ExecStart=cloudflared --no-autoupdate tunnel --config %h/.config/gridterm/cloudflared.yml run
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
