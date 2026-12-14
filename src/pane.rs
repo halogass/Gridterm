@@ -9,7 +9,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vte4::prelude::*;
 
 /// Where a dragged pane would land.
@@ -51,6 +51,8 @@ pub struct Tab {
     pid_tries: Cell<u32>,
     /// Hidden from remote access.
     pub private: Cell<bool>,
+    /// Recent automatic re-attaches (tmux mode), to stop a loop.
+    reattaches: RefCell<Vec<Instant>>,
 }
 
 const URL_REGEX: &str = r#"(?:https?|ftp|file)://[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}]"#;
@@ -99,6 +101,7 @@ impl Tab {
             inner_pid: Cell::new(0),
             pid_tries: Cell::new(0),
             private: Cell::new(false),
+            reattaches: RefCell::new(Vec::new()),
         });
         tab.connect_signals();
         tab.spawn(&win.cfg.shell, &cwd);
@@ -136,11 +139,15 @@ impl Tab {
 
     fn connect_signals(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
-        self.term.connect_child_exited(move |_, _| {
+        self.term.connect_child_exited(move |_, status| {
             if let Some(t) = w.upgrade() {
                 if let Some(win) = t.win.upgrade() {
                     // Defer: the terminal may be mid-signal.
-                    glib::idle_add_local_once(move || win.on_tab_exited(&t));
+                    glib::idle_add_local_once(move || {
+                        if !t.recover_tmux(status) {
+                            win.on_tab_exited(&t);
+                        }
+                    });
                 }
             }
         });
@@ -272,6 +279,47 @@ impl Tab {
             true
         });
         self.term.add_controller(target);
+    }
+
+    /// tmux mode: the tmux client in this tab ended. If only the client went
+    /// away (detached) or tmux's server died, keep the tab: attach again, or
+    /// start a new shell. Returns false when the shell itself ended, so the
+    /// tab should close as usual.
+    fn recover_tmux(self: &Rc<Self>, status: i32) -> bool {
+        let Some(name) = self.session.clone() else { return false };
+        // tmux's client exits with 0 after "[exited]" and "[detached]", and
+        // with 1 after "[server exited]" / "[lost server]".
+        let server_lost = status != 0;
+        if !server_lost && !tmux::has_session(&name) {
+            return false;
+        }
+        {
+            let mut r = self.reattaches.borrow_mut();
+            r.retain(|t| t.elapsed() < Duration::from_secs(30));
+            if r.len() >= 3 {
+                self.term.feed(b"\r\ngridterm: tmux keeps stopping; close this tab (Ctrl+Shift+W) and check tmux.\r\n");
+                return true;
+            }
+            r.push(Instant::now());
+        }
+        let msg: &[u8] = if server_lost {
+            b"\r\ngridterm: tmux stopped; starting a new shell here.\r\n"
+        } else {
+            b"\r\ngridterm: reattaching...\r\n"
+        };
+        self.term.feed(msg);
+        self.pid.set(0);
+        self.inner_pid.set(0);
+        self.pid_tries.set(0);
+        let cwd = {
+            let c = self.info.borrow().cwd.clone();
+            if c.is_empty() || !std::path::Path::new(&c).is_dir() { self.start_cwd.clone() } else { c }
+        };
+        if let Some(win) = self.win.upgrade() {
+            let shell = win.cfg.shell.clone();
+            self.spawn(&shell, &cwd);
+        }
+        true
     }
 
     /// Pid of the shell: the spawned one, or the one inside the tmux session.

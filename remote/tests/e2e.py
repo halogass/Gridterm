@@ -292,6 +292,14 @@ def main():
         srv.wait(timeout=5)
         time.sleep(0.5)
         check("server stop while controlling keeps the shell", tmux("has-session", "-t", "=" + session).returncode == 0)
+        store = f"{wd}/home/.state/gridterm/remote-server/passkeys.json"
+        good = open(store).read()
+        with open(store, "w") as f:
+            f.write('{"keys": [ broken')
+        r = subprocess.run([a.server, "serve"], env=env, capture_output=True, text=True, timeout=10)
+        check("damaged passkey file: server refuses to start", r.returncode != 0, r.stderr[-200:])
+        with open(store, "w") as f:
+            f.write(good)
     finally:
         srv.terminate()
         try:
@@ -336,7 +344,14 @@ def run_tests(a, env, wd, session, tmux):
     check("register without enrolment code -> error", req("/api/register/start", {"code": "AAAAA-AAAAA"})[0] == 400)
 
     print("Adding a device")
-    out = subprocess.run([a.server, "enrol", "5"], env=env, capture_output=True, text=True).stdout
+    enrol = lambda *args: subprocess.run([a.server, "enrol", *args], env=env, capture_output=True, text=True)
+    check("enrol needs the email when several are allowed", enrol("5").returncode == 2)
+    check("enrol refuses an email that is not allowed", enrol("intruder@example.com").returncode == 2)
+    out = enrol(EMAIL2, "5").stdout
+    code2 = out.split("One-time code: ")[1].split()[0]
+    check("code made for another account refused", req("/api/register/start", {"code": code2})[0] == 400)
+    check("...and kept for that account", req("/api/register/start", {"code": code2}, tok=token(email=EMAIL2))[0] == 200)
+    out = enrol(EMAIL, "5").stdout
     code = out.split("One-time code: ")[1].split()[0]
     check("wrong code refused", req("/api/register/start", {"code": "WRONG-CODE1"})[0] == 400)
     s, raw, _ = req("/api/register/start", {"code": code.lower()})
@@ -346,7 +361,7 @@ def run_tests(a, env, wd, session, tmux):
     cred = pk.create(reg["options"])
     check("code works once: second sign-up refused", req("/api/register/start", {"code": code})[0] == 400)
     check("other account cannot finish this sign-up", req("/api/register/finish", {"ceremony": reg["ceremony"], "credential": cred}, tok=token(email=EMAIL2))[0] == 400)
-    out = subprocess.run([a.server, "enrol", "5"], env=env, capture_output=True, text=True).stdout
+    out = enrol(EMAIL, "5").stdout
     code = out.split("One-time code: ")[1].split()[0]
     s, raw, _ = req("/api/register/start", {"code": code})
     reg = jbody(raw)
@@ -377,6 +392,15 @@ def run_tests(a, env, wd, session, tmux):
     time.sleep(0.6)
     screen = tmux("capture-pane", "-p", "-t", f"={session}:").stdout
     check("paste typed into the tab", s == 200 and "pasted-42" in screen, screen[-300:])
+    # tmux's command parser must not see the text: a trailing ";" or "\;"
+    # would be changed if it were passed as an argument.
+    hold = ControlHold(session, cookie)
+    s, raw, _ = req("/api/paste", {"session": session, "text": ": SEMI-A; SEMI-B\\;", "enter": False}, cookie=cookie, csrf=csrf)
+    hold.stop()
+    time.sleep(0.5)
+    screen = tmux("capture-pane", "-p", "-t", f"={session}:").stdout
+    check("paste keeps ; and \\; exactly", s == 200 and ": SEMI-A; SEMI-B\\;" in screen, screen[-200:])
+    tmux("send-keys", "-t", f"={session}:", "C-u")
     s, raw, _ = req(f"/api/history/{session}?lines=100", cookie=cookie)
     check("scroll-back returns output", s == 200 and b"pasted-42" in raw)
 
@@ -434,10 +458,12 @@ def run_tests(a, env, wd, session, tmux):
         closed = False
         async with websockets.connect(f"ws://localhost:{PORT}/ws/term/{session}?mode=control", additional_headers=hdrs, origin=ORIGIN) as ws:
             await asyncio.sleep(1.5)
-            # prefix (C-b) then ":" and a switch-client command
-            for part in ["\x02", ":", "switch-client -t =" + other, "\r"]:
+            # The prefix key is off: C-b then ":" reaches the shell as text.
+            for part in ["\x02", ":", "PREFIX-OFF-CHECK", "\r"]:
                 await ws.send(json.dumps({"t": "in", "d": part}))
                 await asyncio.sleep(0.3)
+            # The shell itself can still run tmux: the bridge must notice.
+            await ws.send(json.dumps({"t": "in", "d": "tmux switch-client -t =" + other + "\r"}))
             end = time.time() + 5
             try:
                 while time.time() < end:
@@ -451,8 +477,43 @@ def run_tests(a, env, wd, session, tmux):
         return closed, got
 
     closed, got = asyncio.run(escape())
-    check("control: switching to another tab with tmux keys closes the view", closed, got[-200:])
+    check("tmux prefix key is off for remote clients", b":PREFIX-OFF-CHECK: command not found" in got, got[-300:])
+    # (A shell can read any tab anyway; see docs/remote.md, "Hiding a tab".)
+    check("control: switching to another tab with tmux closes the view", closed, got[-200:])
     tmux("kill-session", "-t", "=" + other)
+
+    async def until_closed(exp_in, wait):
+        hdrs = {"Cf-Access-Jwt-Assertion": token(exp_in=exp_in), "Cookie": cookie}
+        start = time.time()
+        try:
+            async with websockets.connect(f"ws://localhost:{PORT}/ws/term/{session}?mode=view", additional_headers=hdrs, origin=ORIGIN) as ws:
+                while time.time() - start < wait:
+                    await asyncio.wait_for(ws.recv(), timeout=wait)
+        except (websockets.exceptions.ConnectionClosed, asyncio.TimeoutError):
+            pass
+        return time.time() - start
+
+    took = asyncio.run(until_closed(3, 10))
+    check("terminal closes when the Access token expires", took < 6, round(took, 1))
+
+    async def many(n):
+        hdrs = {"Cf-Access-Jwt-Assertion": token(), "Cookie": cookie}
+        socks = []
+        refused = 0
+        for _ in range(n):
+            ws = await websockets.connect(f"ws://localhost:{PORT}/ws/term/{session}?mode=view", additional_headers=hdrs, origin=ORIGIN)
+            socks.append(ws)
+        await asyncio.sleep(1.5)
+        for ws in socks:
+            if ws.close_code == 1013:
+                refused += 1
+        for ws in socks:
+            await ws.close()
+        return refused
+
+    refused = asyncio.run(many(26))
+    check("open terminals per account are capped (24)", refused == 2, refused)
+    time.sleep(1)
 
     print("Private tabs")
     tmux("set-option", "-t", f"={session}:", "@gt_private", "1")
@@ -489,10 +550,19 @@ def run_tests(a, env, wd, session, tmux):
     s, raw, _ = req("/api/login/finish", {"ceremony": lg["ceremony"], "credential": pk.get(lg["options"])})
     check("passkey revoked mid sign-in is refused", s == 400, raw[:200])
     check("revoked passkey stays revoked", "no passkey" in subprocess.run([a.server, "passkeys"], env=env, capture_output=True, text=True).stdout.lower() or req("/api/login/start", {})[0] == 400)
+    check("revoking ends the device's open session", req("/api/panes", cookie=cookie)[0] == 401)
+    out = enrol(EMAIL, "5").stdout
+    code = out.split("One-time code: ")[1].split()[0]
+    s, raw, _ = req("/api/register/start", {"code": code})
+    reg = jbody(raw)
+    s, raw, h = req("/api/register/finish", {"ceremony": reg["ceremony"], "credential": SoftPasskey().create(reg["options"]), "label": "second"})
+    cookie = session_cookie(h)
+    check("a new device can be added after a revoke", s == 200 and req("/api/panes", cookie=cookie)[0] == 200)
 
     print("Audit log")
     log = open(f"{wd}/home/.state/gridterm/remote-server/audit.log").read()
     check("audit log records sign-ins and opens", "signed in (passkey)" in log and f"open {session} (control)" in log and "refused" in log)
+    check("audit log records refused cross-site requests", "refused: cross-site" in log)
     check("audit log has no typed text", "CTRL-" not in log and "pasted" not in log)
     mode = os.stat(f"{wd}/home/.state/gridterm/remote-server/passkeys.json").st_mode & 0o777
     check("passkey store is private (0600)", mode == 0o600, oct(mode))

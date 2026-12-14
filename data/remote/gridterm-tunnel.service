@@ -9,7 +9,7 @@ ConditionPathExists=%h/.config/gridterm/cloudflared.yml
 
 [Service]
 Type=simple
-ExecStart=cloudflared --no-autoupdate tunnel --config %h/.config/gridterm/cloudflared.yml run
+ExecStart="@CLOUDFLARED@" --no-autoupdate tunnel --config %h/.config/gridterm/cloudflared.yml run
 Restart=on-failure
 RestartSec=5
 UMask=0077

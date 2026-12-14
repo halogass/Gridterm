@@ -17,7 +17,9 @@ const HELP: &str = "gridterm-remote: open gridterm's terminals in a browser (see
 
 Usage:
   gridterm-remote [serve]          run the web server (normally a systemd user service)
-  gridterm-remote enrol [MINUTES]  make a one-time code to add a phone or laptop (default 10 min)
+  gridterm-remote enrol [EMAIL] [MINUTES]
+                                   make a one-time code to add a phone or laptop for EMAIL
+                                   (needed when several emails are allowed; default 10 min)
   gridterm-remote passkeys         list the devices that can sign in
   gridterm-remote revoke N         remove device N from that list
   gridterm-remote check            check the config and Cloudflare's signing keys
@@ -51,13 +53,32 @@ fn main() {
             0
         }
         "enrol" | "enroll" => {
-            let minutes = args.get(1).and_then(|m| m.parse().ok()).unwrap_or(10u64).clamp(1, 60);
-            match auth::new_enrol_code(minutes) {
+            let minutes = args[1..].iter().find_map(|m| m.parse().ok()).unwrap_or(10u64).clamp(1, 60);
+            let allowed = match config::Config::load(&config_path) {
+                Ok(c) => c.allowed_emails,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            let email = match args[1..].iter().find(|a| a.contains('@')) {
+                Some(e) => e.to_ascii_lowercase(),
+                None if allowed.len() == 1 => allowed[0].clone(),
+                None => {
+                    eprintln!("gridterm-remote: say which account the code is for: gridterm-remote enrol EMAIL");
+                    std::process::exit(2);
+                }
+            };
+            if !allowed.contains(&email) {
+                eprintln!("gridterm-remote: {email} is not in allowed_emails");
+                std::process::exit(2);
+            }
+            match auth::new_enrol_code(minutes, &email) {
                 Ok(code) => {
                     println!("One-time code: {code}");
-                    println!("Valid for {minutes} minutes, for one device. Open the remote page on the new device,");
+                    println!("For {email}. Valid for {minutes} minutes, for one device. Open the remote page on the new device,");
                     println!("sign in with Cloudflare, tap \"Add this device\" and enter the code.");
-                    audit::log("-", "local", "enrolment code created");
+                    audit::log(&email, "local", "enrolment code created");
                     0
                 }
                 Err(e) => {
@@ -67,7 +88,13 @@ fn main() {
             }
         }
         "passkeys" => {
-            let keys = auth::list_keys();
+            let keys = match auth::list_keys() {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("gridterm-remote: {e}");
+                    std::process::exit(1);
+                }
+            };
             if keys.is_empty() {
                 println!("No devices yet. Add one with: gridterm-remote enrol");
             }
@@ -83,13 +110,17 @@ fn main() {
             }
             0
         }
-        "revoke" => match args.get(1).and_then(|n| n.parse::<usize>().ok()).and_then(auth::revoke_key) {
-            Some(k) => {
-                println!("Removed {} ({}). Restart the service to end its open sessions.", k.label, k.email);
+        "revoke" => match args.get(1).and_then(|n| n.parse::<usize>().ok()).map(auth::revoke_key) {
+            Some(Ok(Some(k))) => {
+                println!("Removed {} ({}). Its open sessions have ended.", k.label, k.email);
                 audit::log(&k.email, "local", &format!("passkey removed ({})", k.label));
                 0
             }
-            None => {
+            Some(Err(e)) => {
+                eprintln!("gridterm-remote: {e}");
+                1
+            }
+            _ => {
                 eprintln!("gridterm-remote: give a number from `gridterm-remote passkeys`");
                 1
             }
@@ -125,16 +156,36 @@ fn check(path: &std::path::Path) -> i32 {
         return 1;
     }
     println!("Cloudflare Access signing keys: {ok} found");
-    if !which("tmux") {
-        eprintln!("tmux is not installed (sudo apt install tmux)");
+    match tmux_check() {
+        Ok(v) => println!("tmux: {v}"),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    if let Err(e) = auth::list_keys() {
+        eprintln!("{e}");
         return 1;
     }
-    println!("tmux: found");
     0
 }
 
-fn which(cmd: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+/// tmux 3.2 or newer (attach-session -f read-only,ignore-size).
+fn tmux_check() -> Result<String, String> {
+    let out = std::process::Command::new("tmux")
+        .arg("-V")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| "tmux is not installed (sudo apt install tmux)".to_string())?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let num = v.split_whitespace().nth(1).unwrap_or("").trim_start_matches(|c: char| !c.is_ascii_digit());
+    let mut it = num.split('.');
+    let major: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let minor: u32 = it.next().unwrap_or("0").chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+    if (major, minor) < (3, 2) {
+        return Err(format!("{v} is too old; gridterm-remote needs tmux 3.2 or newer"));
+    }
+    Ok(v)
 }
 
 fn serve(path: &std::path::Path) -> i32 {
@@ -152,15 +203,15 @@ fn serve(path: &std::path::Path) -> i32 {
             return 1;
         }
     };
-    if !which("tmux") {
-        eprintln!("gridterm-remote: tmux is not installed (sudo apt install tmux)");
+    if let Err(e) = tmux_check() {
+        eprintln!("gridterm-remote: {e}");
         return 1;
     }
     let listen = cfg.listen;
     let state = Arc::new(web::AppState {
         access: access::Access::new(&cfg),
         auth,
-        viewers: panes::Viewers::default(),
+        viewers: panes::Viewers::new(),
         push: cfg.push.then(|| push::Push::load(&cfg.public_origin)),
         cfg,
     });

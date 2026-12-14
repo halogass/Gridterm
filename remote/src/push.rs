@@ -10,10 +10,41 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use web_push_native::WebPushBuilder;
 
+/// One device's subscription: only what sending needs, tied to the
+/// account and the passkey that signed in when it was made.
 #[derive(Serialize, Deserialize, Clone)]
-struct Sub {
-    email: String,
-    sub: serde_json::Value,
+pub struct Sub {
+    pub email: String,
+    /// Passkey of the device (None: made by a test build).
+    #[serde(default)]
+    pub cred: Option<String>,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+impl Sub {
+    fn builder(&self) -> Option<WebPushBuilder> {
+        serde_json::from_value(serde_json::json!({
+            "endpoint": self.endpoint,
+            "keys": {"p256dh": self.p256dh, "auth": self.auth},
+        }))
+        .ok()
+    }
+}
+
+const MAX_PER_EMAIL: usize = 10;
+const MAX_TOTAL: usize = 50;
+
+/// Notification text: no control characters, at most `max` characters.
+pub fn clean(s: &str, max: usize) -> String {
+    let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let t = t.trim();
+    if t.chars().count() > max {
+        format!("{}…", t.chars().take(max - 1).collect::<String>())
+    } else {
+        t.to_string()
+    }
 }
 
 pub struct Push {
@@ -78,49 +109,82 @@ impl Push {
         }
     }
 
-    pub fn subscribe(&self, email: &str, sub: serde_json::Value) -> Result<(), &'static str> {
-        let endpoint = sub.get("endpoint").and_then(|e| e.as_str()).ok_or("no endpoint")?.to_string();
+    pub fn subscribe(&self, email: &str, cred: Option<String>, sub: serde_json::Value) -> Result<(), &'static str> {
+        let field = |path: &[&str]| {
+            let mut v = &sub;
+            for p in path {
+                v = v.get(*p)?;
+            }
+            v.as_str().filter(|s| !s.is_empty() && s.len() <= 2048).map(str::to_string)
+        };
+        let endpoint = field(&["endpoint"]).ok_or("no endpoint")?;
         if !allowed_endpoint(&endpoint) {
             return Err("unknown push service");
         }
-        serde_json::from_value::<WebPushBuilder>(sub.clone()).map_err(|_| "bad subscription")?;
+        let s = Sub {
+            email: email.to_string(),
+            cred,
+            endpoint,
+            p256dh: field(&["keys", "p256dh"]).ok_or("bad subscription")?,
+            auth: field(&["keys", "auth"]).ok_or("bad subscription")?,
+        };
+        s.builder().ok_or("bad subscription")?;
         let mut subs = self.subs.lock().unwrap();
-        subs.retain(|s| s.sub.get("endpoint").and_then(|e| e.as_str()) != Some(endpoint.as_str()));
-        subs.push(Sub { email: email.to_string(), sub });
-        if subs.len() > 50 {
-            subs.remove(0);
+        subs.retain(|x| x.endpoint != s.endpoint);
+        // Limits: an account only ever pushes out its own oldest devices.
+        while subs.iter().filter(|x| x.email == s.email).count() >= MAX_PER_EMAIL {
+            if let Some(i) = subs.iter().position(|x| x.email == s.email) {
+                subs.remove(i);
+            }
         }
+        if subs.len() >= MAX_TOTAL {
+            return Err("too many devices have notifications on");
+        }
+        subs.push(s);
         self.save(&subs);
         Ok(())
     }
 
-    pub fn unsubscribe(&self, endpoint: &str) {
+    pub fn unsubscribe(&self, email: &str, endpoint: &str) {
         let mut subs = self.subs.lock().unwrap();
-        subs.retain(|s| s.sub.get("endpoint").and_then(|e| e.as_str()) != Some(endpoint));
+        subs.retain(|s| !(s.email == email && s.endpoint == endpoint));
         self.save(&subs);
     }
 
-    pub async fn send_all(&self, title: &str, body: &str, session: &str) {
-        let payload = serde_json::json!({"title": title, "body": body, "session": session}).to_string();
-        let subs = self.subs.lock().unwrap().clone();
-        let mut gone = Vec::new();
+    /// A device signed out or its passkey was removed.
+    pub fn forget_device(&self, cred: &str) {
+        let mut subs = self.subs.lock().unwrap();
+        subs.retain(|s| s.cred.as_deref() != Some(cred));
+        self.save(&subs);
+    }
+
+    /// Send to every subscription `keep` accepts (still-allowed account,
+    /// passkey still there); drop the others and the ones that expired.
+    pub async fn send_all(&self, title: &str, body: &str, session: &str, keep: impl Fn(&Sub) -> bool) {
+        let payload = serde_json::json!({"title": clean(title, 60), "body": clean(body, 120), "session": session}).to_string();
+        let (subs, stale): (Vec<Sub>, Vec<Sub>) = self.subs.lock().unwrap().clone().into_iter().partition(|s| keep(s));
+        let mut gone: Vec<String> = stale.into_iter().map(|s| s.endpoint).collect();
         for s in subs {
-            let Ok(builder) = serde_json::from_value::<WebPushBuilder>(s.sub.clone()) else { continue };
-            let Ok(req) = builder.with_vapid(&self.key, &self.contact).build(payload.clone()) else { continue };
+            let Some(builder) = s.builder() else { continue };
+            let req = match builder.with_vapid(&self.key, &self.contact).build(payload.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("gridterm-remote: push not sent: {e}");
+                    continue;
+                }
+            };
             let Ok(req) = reqwest::Request::try_from(req) else { continue };
             match self.http.execute(req).await {
-                Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
-                    if let Some(e) = s.sub.get("endpoint").and_then(|e| e.as_str()) {
-                        gone.push(e.to_string());
-                    }
-                }
+                Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => gone.push(s.endpoint.clone()),
                 Ok(r) if !r.status().is_success() => eprintln!("gridterm-remote: push failed: {}", r.status()),
                 Err(e) => eprintln!("gridterm-remote: push failed: {e}"),
                 _ => {}
             }
         }
-        for e in gone {
-            self.unsubscribe(&e);
+        if !gone.is_empty() {
+            let mut subs = self.subs.lock().unwrap();
+            subs.retain(|s| !gone.contains(&s.endpoint));
+            self.save(&subs);
         }
     }
 }
@@ -133,19 +197,24 @@ pub async fn watch(state: std::sync::Arc<crate::web::AppState>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let Some(push) = state.push.as_ref() else { return };
-        let mut now = HashMap::new();
+        let mut now: HashMap<String, bool> = HashMap::new();
         for t in crate::panes::tabs() {
             let Some(s) = t.get("session").and_then(|s| s.as_str()) else { continue };
             let att = t.get("attention").and_then(|a| a.as_bool()).unwrap_or(false);
+            // A session listed twice (two windows) is announced once.
+            if now.contains_key(s) {
+                continue;
+            }
             now.insert(s.to_string(), att);
             if att && !first && !before.get(s).copied().unwrap_or(false) && !state.viewers.watching(s) {
                 let cwd = t.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
-                let what = t
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .or_else(|| t.get("title").and_then(|c| c.as_str()))
-                    .unwrap_or("shell");
-                push.send_all("A pane needs you", &format!("{cwd} ▸ {what}"), s).await;
+                // The command's name only: a title is set by terminal
+                // output, which must not be able to write notifications.
+                let what = t.get("command").and_then(|c| c.as_str()).unwrap_or("shell");
+                let keep = |sub: &Sub| {
+                    state.cfg.allowed_emails.contains(&sub.email) && sub.cred.as_deref().is_none_or(|c| state.auth.cred_valid(c))
+                };
+                push.send_all("A pane needs you", &format!("{cwd} ▸ {what}"), s, keep).await;
             }
         }
         before = now;
@@ -155,7 +224,13 @@ pub async fn watch(state: std::sync::Arc<crate::web::AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed_endpoint;
+    use super::{allowed_endpoint, clean};
+
+    #[test]
+    fn cleaned() {
+        assert_eq!(clean("a\x1b[31mb\nc", 60), "a [31mb c");
+        assert_eq!(clean(&"x".repeat(200), 10).chars().count(), 10);
+    }
 
     #[test]
     fn endpoints() {

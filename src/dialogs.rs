@@ -737,7 +737,7 @@ pub fn load_layout(win: &Rc<Win>) {
             match node {
                 Ok(n) => {
                     dd.close();
-                    w.apply_layout(&n, None);
+                    w.apply_layout(&n.without_sessions(), None);
                 }
                 Err(e) => message(&w, "Cannot use this layout", &e),
             }
@@ -776,7 +776,7 @@ pub fn save_layout(win: &Rc<Win>) {
             if n.is_empty() {
                 return;
             }
-            if let Some(layout) = w.snapshot() {
+            if let Some(layout) = w.snapshot().map(|l| l.without_sessions()) {
                 dd.close();
                 if let Err(e) = session::save_layout(&n, &SavedLayout::Tree { layout }) {
                     message(&w, "Could not save the layout", &e);

@@ -35,6 +35,21 @@ pub struct PaneState {
 }
 
 impl Node {
+    /// The same layout without tmux session names: for saved layouts and
+    /// presets, which must start new shells instead of attaching to the
+    /// ones another pane or window is using.
+    pub fn without_sessions(&self) -> Node {
+        match self {
+            Node::Split { horizontal, ratio, a, b } => Node::Split {
+                horizontal: *horizontal,
+                ratio: *ratio,
+                a: Box::new(a.without_sessions()),
+                b: Box::new(b.without_sessions()),
+            },
+            Node::Pane(st) => Node::Pane(PaneState { sessions: Vec::new(), ..st.clone() }),
+        }
+    }
+
     pub fn leaf_count(&self) -> usize {
         match self {
             Node::Pane(_) => 1,

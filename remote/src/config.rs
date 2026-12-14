@@ -80,9 +80,9 @@ team_domain = "myteam.cloudflareaccess.com"
 aud = "0123456789abcdef..."
 
 [security]
-# session_hours = 12    # passkey sign-in lasts at most this long
-# idle_minutes = 30     # ...or ends after this long without use
-# lock_minutes = 5      # the page locks after this long in the background
+# session_hours = 12    # passkey sign-in lasts at most this long (max 24)
+# idle_minutes = 30     # ...or ends after this long without use (max 60)
+# lock_minutes = 5      # ...or after this long in the background (2 to 60)
 # push = true           # phone notifications when a pane needs you
 "#;
 
@@ -147,9 +147,12 @@ impl Config {
             team_domain: team,
             aud,
             certs_url,
-            session_secs: mins(s.session_hours.map(|h| h * 60.0), 12.0 * 60.0, 5.0, 7.0 * 24.0 * 60.0),
-            idle_secs: mins(s.idle_minutes, 30.0, 1.0, 24.0 * 60.0),
-            lock_secs: mins(s.lock_minutes, 5.0, 0.5, 24.0 * 60.0),
+            // Upper limits follow NIST SP 800-63B (AAL2): re-authenticate
+            // at least every 24 hours, and after 1 hour of inactivity.
+            session_secs: mins(s.session_hours.map(|h| h * 60.0), 12.0 * 60.0, 5.0, 24.0 * 60.0),
+            idle_secs: mins(s.idle_minutes, 30.0, 1.0, 60.0),
+            // At least 2 minutes: a visible page checks in every 30 s.
+            lock_secs: mins(s.lock_minutes, 5.0, 2.0, 60.0),
             push: s.push.unwrap_or(true),
         })
     }

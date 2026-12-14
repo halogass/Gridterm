@@ -7,6 +7,7 @@
 //! Server → browser: binary = terminal output; text = `{"t":"size",...}`
 //! whenever the terminal size changes.
 
+use crate::auth::Use;
 use crate::web::AppState;
 use crate::{audit, panes};
 use axum::extract::ws::{Message, WebSocket};
@@ -38,6 +39,19 @@ pub struct Open {
     pub control: bool,
     pub fit: bool,
     pub ip: String,
+    /// When the Cloudflare Access token used to connect expires (Unix
+    /// seconds). The socket closes then, and the page reconnects with a
+    /// fresh token, so a user removed from Access loses an open terminal too.
+    pub access_exp: u64,
+}
+
+/// Takes the connection off the viewer list however `run` ends.
+struct Registered<'a>(&'a AppState, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.viewers.remove(self.1);
+    }
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -46,6 +60,14 @@ fn size(cols: u16, rows: u16) -> PtySize {
 
 pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if !state.viewers.add(id, &o.session, &o.email, o.control, &o.token) {
+        audit::log(&o.email, &o.ip, &format!("refused: too many open terminals ({})", o.session));
+        let _ = ws
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame { code: 1013, reason: "too many open terminals".into() })))
+            .await;
+        return;
+    }
+    let _registered = Registered(&state, id);
     let (mut cols, mut rows) = panes::window_size(&o.session).await.unwrap_or((80, 24));
     let pty = match native_pty_system().openpty(size(cols, rows)) {
         Ok(p) => p,
@@ -111,13 +133,14 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
         }
     });
 
-    state.viewers.add(id, &o.session, &o.email, o.control);
     let what = if o.control { "control" } else { "view" };
     audit::log(&o.email, &o.ip, &format!("open {} ({what})", o.session));
-    if o.control {
-        panes::notify_desktop("Remote control started", &format!("{} can type in a gridterm tab", o.email));
-    } else {
-        panes::notify_desktop("Remote viewer", &format!("{} is viewing a gridterm tab", o.email));
+    if state.viewers.should_notify(&o.email, &o.session, o.control) {
+        if o.control {
+            panes::notify_desktop("Remote control started", &format!("{} can type in a gridterm tab", o.email));
+        } else {
+            panes::notify_desktop("Remote viewer", &format!("{} is viewing a gridterm tab", o.email));
+        }
     }
 
     let size_msg = |c: u16, r: u16| Message::Text(format!("{{\"t\":\"size\",\"cols\":{c},\"rows\":{r}}}").into());
@@ -150,10 +173,11 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
                 match serde_json::from_str::<In>(&text) {
                     Ok(In::In { d }) if o.control => {
                         last_ping = Instant::now();
+                        // The page sends big pastes in pieces of 16 KB.
                         if d.len() <= 64 * 1024 && in_tx.send(d.into_bytes()).is_err() {
                             break;
                         }
-                        let _ = state.auth.session(&o.token, &o.email, true);
+                        let _ = state.auth.session(&o.token, &o.email, Use::Active);
                     }
                     Ok(In::Resize { cols: c, rows: r }) if o.fit => {
                         let s = size(c, r);
@@ -162,8 +186,10 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
                         alive = ws.send(size_msg(cols, rows)).await.is_ok();
                     }
                     Ok(In::Ping) => {
+                        // Keeps the socket and the "page is visible" timer
+                        // alive, but is not activity: the idle limit still runs.
                         last_ping = Instant::now();
-                        let _ = state.auth.session(&o.token, &o.email, true);
+                        let _ = state.auth.session(&o.token, &o.email, Use::Seen);
                     }
                     _ => {}
                 }
@@ -173,8 +199,11 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
                 if last_ping.elapsed() > PING_TIMEOUT {
                     break;
                 }
-                // Signed out, timed out, or locked: close.
-                if state.auth.session(&o.token, &o.email, false).is_none() {
+                // Signed out, timed out, locked, or the passkey removed.
+                if state.auth.session(&o.token, &o.email, Use::Peek).is_none() {
+                    break;
+                }
+                if crate::util::now_secs() >= o.access_exp {
                     break;
                 }
                 if ticks.is_multiple_of(3) && !panes::may_open(&o.session).await {
@@ -191,7 +220,11 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
                         None => {}
                     }
                 }
-                if !o.fit {
+                // Follow the window's size. In fit mode too: when the desktop
+                // was used last, the window is the desktop's size again, and
+                // the page shows that until the phone types (it then asks
+                // for its own size first).
+                {
                     if let Some((c, r)) = panes::window_size(&o.session).await {
                         if (c, r) != (cols, rows) {
                             (cols, rows) = (c, r);

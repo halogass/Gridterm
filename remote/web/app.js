@@ -19,7 +19,10 @@ const S = {
   csrf: null,
   windows: [],
   viewers: {},
-  order: [],          // tabs in list order (for swiping)
+  order: [],          // tabs in list order (needs-you first)
+  flat: [],           // tabs in gridterm's order (for swiping)
+  gridWin: null,      // window shown in the grid
+  fitAsk: false,      // fit mode: ask for the phone's size at the next layout
   current: null,      // open session name
   control: false,
   fit: false,
@@ -199,6 +202,19 @@ function showLock() {
   stopGrid();
   stopPolling();
   S.csrf = null;
+  // Nothing from the terminals may stay on screen or in memory.
+  $('hist').hidden = true;
+  $('hist-text').textContent = '';
+  histPlain = '';
+  $('cards').textContent = '';
+  $('grid').textContent = '';
+  $('t-title').textContent = '';
+  $('t-sub').textContent = '';
+  $('type').value = '';
+  S.windows = [];
+  S.order = [];
+  S.flat = [];
+  S.viewers = {};
   const me = S.me || {};
   $('lock-email').textContent = me.email ? `Signed in to Cloudflare as ${me.email}` : '';
   const signin = !!me.hasPasskey;
@@ -210,6 +226,7 @@ function showLock() {
 }
 
 async function lockNow(serverToo) {
+  showLock();
   if (serverToo) { try { await api('/api/logout', {}); } catch (_) { /* already out */ } }
   try { S.me = await api('/api/me'); } catch (_) { /* keep old */ }
   showLock();
@@ -245,7 +262,9 @@ async function refreshPanes() {
   S.windows = d.windows || [];
   S.viewers = d.viewers || {};
   const tabs = allTabs();
-  // Panes that need you first, then the order gridterm shows them in.
+  // Swiping follows gridterm's own order, which does not jump around.
+  S.flat = tabs;
+  // The list: panes that need you first, then gridterm's order.
   S.order = tabs.map((t, i) => ({ t, i })).sort((a, b) => (b.t.attention - a.t.attention) || (a.i - b.i)).map((x) => x.t);
   return tabs;
 }
@@ -287,18 +306,46 @@ function renderCards() {
 
 const wide = () => window.matchMedia('(min-width: 768px) and (min-height: 500px)').matches;
 
+// Only what changes the cells: not titles, attention or split sizes
+// (resizing the desktop window must not reconnect every cell).
+const GRID_SKIP = new Set(['attention', 'command', 'title', 'cwd', 'branch', 'focused', 'ratio', 'private']);
+function gridWindow() {
+  return S.windows.find((w) => w.window === S.gridWin) || S.windows[0];
+}
 function gridKey() {
-  return JSON.stringify(S.windows.map((w) => [w.window, w.layout]), (k, v) => (k === 'attention' || k === 'command' || k === 'title' || k === 'cwd' || k === 'branch' || k === 'focused' ? undefined : v));
+  const w = gridWindow();
+  return w ? JSON.stringify([w.window, w.layout], (k, v) => (GRID_SKIP.has(k) ? undefined : v)) : '';
 }
 let lastGridKey = '';
+
+function renderWinChips() {
+  const box = $('win-chips');
+  box.textContent = '';
+  box.hidden = S.windows.length < 2;
+  if (box.hidden) return;
+  const cur = gridWindow();
+  S.windows.forEach((w, i) => {
+    const b = el('button', 'chip' + (w === cur ? ' on' : ''), `Window ${i + 1}`);
+    b.type = 'button';
+    b.addEventListener('click', () => { S.gridWin = w.window; poll(); });
+    box.append(b);
+  });
+}
+
+function setRatios(dom, node) {
+  if (!node || !node.split || !dom) return;
+  const [a, b] = dom.children;
+  a.style.flex = `${node.ratio} 1 0`;
+  b.style.flex = `${1 - node.ratio} 1 0`;
+  setRatios(a, node.a);
+  setRatios(b, node.b);
+}
 
 function buildGridNode(node) {
   if (node.split) {
     const d = el('div', 'split ' + (node.split === 'h' ? 'h' : 'v'));
     const a = buildGridNode(node.a);
     const b = buildGridNode(node.b);
-    a.style.flex = `${node.ratio} 1 0`;
-    b.style.flex = `${1 - node.ratio} 1 0`;
     d.append(a, b);
     return d;
   }
@@ -313,14 +360,17 @@ function buildGridNode(node) {
 
 function renderGrid() {
   const g = $('grid');
+  renderWinChips();
+  const w = gridWindow();
   const key = gridKey();
   if (key !== lastGridKey) {
     stopGrid();
     g.textContent = '';
-    if (S.windows.length) g.append(buildGridNode(S.windows[0].layout));
+    if (w) g.append(buildGridNode(w.layout));
     lastGridKey = key;
     for (const cell of g.querySelectorAll('.cell')) startGridTerm(cell);
   }
+  if (w) { setRatios(g.firstElementChild, w.layout); fitGridTerms(); }
   const bySession = new Map(allTabs().map((t) => [t.session, t]));
   for (const cell of g.querySelectorAll('.cell')) {
     const t = bySession.get(cell.dataset.session);
@@ -336,7 +386,10 @@ function renderGrid() {
 function startGridTerm(cell) {
   if (!window.Terminal) return;
   const host = cell.querySelector('.cterm');
-  const term = new window.Terminal({ fontFamily: FONT, fontSize: 10, theme: THEME, disableStdin: true, cursorBlink: false, scrollback: 0 });
+  const term = new window.Terminal({
+    fontFamily: FONT, fontSize: 10, theme: THEME, disableStdin: true, cursorBlink: false, scrollback: 0,
+    linkHandler: { activate() { /* links open from the full view only */ } },
+  });
   term.open(host);
   const ent = { term, host, ws: null, size: { cols: 80, rows: 24 }, closed: false };
   S.gridTerms.set(cell.dataset.session, ent);
@@ -351,7 +404,7 @@ function startGridTerm(cell) {
         if (d.t === 'size') { ent.size = { cols: d.cols, rows: d.rows }; fitOne(ent); }
       } else term.write(new Uint8Array(m.data));
     };
-    ws.onclose = () => { if (!ent.closed) setTimeout(connect, 3000); };
+    ws.onclose = () => { if (!ent.closed && !document.hidden) setTimeout(connect, 3000); };
   };
   connect();
 }
@@ -441,12 +494,18 @@ function layoutTerm() {
   if (!w) return;
   if (S.fit) {
     const fs = 13 * S.scale;
-    S.term.options.fontSize = Math.max(6, Math.round(fs * 2) / 2);
     const cols = Math.max(20, Math.floor(w / (fs * charRatio())));
     const rows = Math.max(5, Math.floor(wrap.clientHeight / (fs * 1.2)));
-    if (cols !== S.size.cols || rows !== S.size.rows) sendJSON({ t: 'resize', cols, rows });
-    S.term.resize(cols, rows);
-    return;
+    if (cols === S.size.cols && rows === S.size.rows) {
+      S.term.options.fontSize = Math.max(6, Math.round(fs * 2) / 2);
+      S.term.resize(cols, rows);
+      return;
+    }
+    // The window has another size (the desktop was used, or the phone
+    // turned). Ask for the phone's size only when the phone is being used,
+    // so the phone and the desktop do not fight over it; meanwhile show the
+    // window as it is.
+    if (S.fitAsk) { S.fitAsk = false; sendJSON({ t: 'resize', cols, rows }); }
   }
   // Desktop size kept: scale the font so the whole width fits; pinch zooms.
   const fit = w / (S.size.cols * charRatio());
@@ -459,10 +518,27 @@ function sendJSON(o) {
   if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o));
 }
 
+// Input in pieces the server accepts (it refuses more than 64 KB at once).
+function sendInput(d) {
+  if (S.fit) { S.fitAsk = true; layoutTerm(); }
+  const STEP = 16384;
+  for (let i = 0; i < d.length; i += STEP) sendJSON({ t: 'in', d: d.slice(i, i + STEP) });
+}
+
 function sendKeys(d) {
   if (!S.control) { toast('Tap "Take control" to type'); return; }
-  sendJSON({ t: 'in', d });
+  sendInput(d);
 }
+
+// Links in terminal output: say where they go before opening.
+const LINKS = {
+  activate(_e, text) {
+    let u;
+    try { u = new URL(text); } catch (_) { return; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+    if (window.confirm(`Open this link?\n\n${u.hostname}\n\n${u.href.slice(0, 300)}`)) window.open(u.href, '_blank', 'noopener,noreferrer');
+  },
+};
 
 function applySticky(d) {
   if (S.ctrl && d.length === 1) {
@@ -482,7 +558,15 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   S.ws = ws;
   let opened = false;
-  ws.onopen = () => { opened = true; S.retry = 0; banner(''); };
+  let steady = 0;
+  ws.onopen = () => {
+    opened = true;
+    banner('');
+    if (S.fit) S.fitAsk = true;
+    // Back off again only once the connection has held for a while, so a
+    // socket that opens and closes at once does not reconnect in a loop.
+    steady = setTimeout(() => { S.retry = 0; }, 5000);
+  };
   ws.onmessage = (m) => {
     if (typeof m.data === 'string') {
       let d;
@@ -497,6 +581,7 @@ function connect() {
     }
   };
   ws.onclose = async () => {
+    clearTimeout(steady);
     if (S.ws !== ws) return;
     S.ws = null;
     if (!S.wsWanted) return;
@@ -526,10 +611,10 @@ function openTerm(session) {
   $('t-box').textContent = '';
   S.term = new window.Terminal({
     fontFamily: FONT, fontSize: 10, theme: THEME, cursorBlink: false, scrollback: 0,
-    allowProposedApi: false, convertEol: false, macOptionIsMeta: true,
+    allowProposedApi: false, convertEol: false, macOptionIsMeta: true, linkHandler: LINKS,
   });
   S.term.open($('t-box'));
-  S.term.onData((d) => { if (S.control) sendJSON({ t: 'in', d: applySticky(d) }); });
+  S.term.onData((d) => { if (S.control) sendInput(applySticky(d)); });
   // Bracketed-paste friendly, but the phone keyboard sends single chars.
   const ta = $('t-box').querySelector('textarea');
   if (ta) { ta.setAttribute('autocorrect', 'off'); ta.setAttribute('autocapitalize', 'off'); ta.setAttribute('spellcheck', 'false'); }
@@ -680,7 +765,7 @@ function setupGestures() {
 }
 
 function step(dir) {
-  const list = S.order;
+  const list = S.flat;
   if (list.length < 2 || !S.current) return;
   const i = list.findIndex((t) => t.session === S.current);
   const n = list[(i + dir + list.length) % list.length];
@@ -772,7 +857,16 @@ function urlKey(b64) {
   return new Uint8Array(b64u.dec(b64));
 }
 
-async function enableNotifications() {
+async function pushSubscription() {
+  const reg = await navigator.serviceWorker.register('/sw.js');
+  await navigator.serviceWorker.ready;
+  return { reg, sub: await reg.pushManager.getSubscription() };
+}
+
+function notifyIcon(on) { $('btn-notify').textContent = on ? '🔔' : '🔕'; }
+
+// The bell turns notifications on, or off for this device.
+async function toggleNotifications() {
   if (!S.me || !S.me.pushKey) { toast('Notifications are turned off on the server'); return; }
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     const ios = /iPhone|iPad/.test(navigator.userAgent);
@@ -780,18 +874,40 @@ async function enableNotifications() {
     return;
   }
   try {
+    if (Notification.permission === 'granted') {
+      const { sub } = await pushSubscription();
+      if (sub) {
+        await api('/api/push/unsubscribe', { endpoint: sub.endpoint });
+        await sub.unsubscribe();
+        notifyIcon(false);
+        toast('Notifications off on this device');
+        return;
+      }
+    }
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') { toast('Notifications are blocked for this site'); return; }
-    const reg = await navigator.serviceWorker.register('/sw.js');
-    await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlKey(S.me.pushKey) });
-    await api('/api/push/subscribe', { subscription: sub.toJSON() });
+    const { reg, sub } = await pushSubscription();
+    const s2 = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlKey(S.me.pushKey) });
+    await api('/api/push/subscribe', { subscription: s2.toJSON() });
     toast('Notifications on: you will hear when a pane needs you');
-    $('btn-notify').textContent = '🔔';
+    notifyIcon(true);
   } catch (e) {
-    if (!(e instanceof AuthError)) toast('Could not turn on notifications: ' + e.message, 4000);
+    if (!(e instanceof AuthError)) toast('Notifications: ' + e.message, 4000);
   }
+}
+
+// After signing in: send the server this device's current subscription
+// again (browsers renew them, and the server ties it to this passkey).
+async function refreshPush() {
+  if (!S.me.pushKey || !('serviceWorker' in navigator) || !('PushManager' in window) || Notification.permission !== 'granted') {
+    notifyIcon(false);
+    return;
+  }
+  try {
+    const { sub } = await pushSubscription();
+    notifyIcon(!!sub);
+    if (sub) await api('/api/push/subscribe', { subscription: sub.toJSON() });
+  } catch (_) { /* stays as it is */ }
 }
 
 // ---------- start ----------
@@ -802,7 +918,7 @@ function wire() {
   $('btn-show-add').addEventListener('click', () => { $('lock-signin').hidden = true; $('lock-add').hidden = false; lockError(''); });
   $('btn-show-signin').addEventListener('click', () => { $('lock-add').hidden = true; $('lock-signin').hidden = false; lockError(''); });
   $('btn-lock').addEventListener('click', () => lockNow(true));
-  $('btn-notify').addEventListener('click', enableNotifications);
+  $('btn-notify').addEventListener('click', toggleNotifications);
   $('btn-back').addEventListener('click', backToList);
   $('btn-mode').addEventListener('click', toggleControl);
   $('btn-fit').addEventListener('click', toggleFit);
@@ -817,16 +933,30 @@ function wire() {
   buildKeys();
   setupGestures();
 
-  // Ping while visible; lock after a while in the background.
-  setInterval(() => { if (!document.hidden) sendJSON({ t: 'ping' }); }, 30000);
+  // Ping while visible (the grid's cells too); lock after a while in the
+  // background.
+  setInterval(() => {
+    if (document.hidden) return;
+    sendJSON({ t: 'ping' });
+    for (const ent of S.gridTerms.values()) if (ent.ws && ent.ws.readyState === 1) ent.ws.send('{"t":"ping"}');
+  }, 30000);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { S.hiddenAt = Date.now(); return; }
+    if (document.hidden) {
+      S.hiddenAt = Date.now();
+      // No terminal stays connected while nobody can see it.
+      if (S.ws) { const old = S.ws; S.ws = null; try { old.close(); } catch (_) { /* gone */ } }
+      stopGrid();
+      return;
+    }
     const away = S.hiddenAt ? (Date.now() - S.hiddenAt) / 1000 : 0;
     S.hiddenAt = 0;
     if (S.me && S.me.signedIn !== false && away > (S.me.lockSecs || 300) && $('lock').hidden) { lockNow(true); return; }
-    if (S.current && !S.ws && S.wsWanted) connect();
+    if (S.current && !S.ws && S.wsWanted) { S.term && S.term.reset(); connect(); }
     if ($('lock').hidden) poll();
   });
+  // Restored from the back/forward cache: start over, from the server.
+  window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+  window.addEventListener('pagehide', () => { closeTerm(); stopGrid(); });
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (e) => {
       const s = e.data && e.data.open;
@@ -855,11 +985,7 @@ async function start() {
   lockError('');
   show('list');
   startPolling();
-  if ('serviceWorker' in navigator && 'Notification' in window && Notification.permission === 'granted') {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  } else {
-    $('btn-notify').textContent = '🔕';
-  }
+  refreshPush();
   await poll();
   routeHash();
 }

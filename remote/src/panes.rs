@@ -28,20 +28,21 @@ fn strip_private(node: &Value) -> Option<Value> {
             (a, b) => a.or(b),
         };
     }
-    let tabs: Vec<Value> = node
-        .get("tabs")?
-        .as_array()?
-        .iter()
-        .filter(|t| !t.get("private").and_then(Value::as_bool).unwrap_or(false))
-        .filter(|t| t.get("session").and_then(Value::as_str).is_some_and(util::valid_session))
-        .cloned()
-        .collect();
+    let all = node.get("tabs")?.as_array()?;
+    let active = node.get("active").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let keep = |t: &Value| {
+        !t.get("private").and_then(Value::as_bool).unwrap_or(false)
+            && t.get("session").and_then(Value::as_str).is_some_and(util::valid_session)
+    };
+    let tabs: Vec<Value> = all.iter().filter(|t| keep(t)).cloned().collect();
     if tabs.is_empty() {
         return None;
     }
+    // The active tab's new position: the tabs before it that were kept
+    // (if it was removed itself, the one that now takes its place).
+    let before = all.iter().take(active).filter(|t| keep(t)).count();
     let mut n = node.clone();
-    let active = n.get("active").and_then(Value::as_u64).unwrap_or(0) as usize;
-    n["active"] = Value::from(active.min(tabs.len() - 1));
+    n["active"] = Value::from(before.min(tabs.len() - 1));
     n["tabs"] = Value::from(tabs);
     Some(n)
 }
@@ -152,11 +153,28 @@ pub async fn history(session: &str, lines: u32) -> Option<String> {
 /// Paste text like a terminal paste (bracketed when the program wants it),
 /// then optionally press Enter.
 pub async fn paste(session: &str, text: &str, enter: bool) -> bool {
+    use tokio::io::AsyncWriteExt;
     let target = format!("={session}:");
     if !text.is_empty() {
+        // Through stdin (load-buffer -), not as an argument: tmux's parser
+        // would eat a trailing ";" or turn "\;" into ";".
         let buf = format!("gtr-{}", util::hex(&util::random_bytes::<6>()));
-        let ok = tmux().args(["set-buffer", "-b", &buf, "--", text]).status().await.is_ok_and(|s| s.success());
-        if !ok {
+        let Ok(mut child) = Command::new("tmux")
+            .arg("-L")
+            .arg(SOCKET)
+            .args(["load-buffer", "-b", &buf, "-"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).await.is_err() {
+                return false;
+            }
+        }
+        if !child.wait().await.is_ok_and(|s| s.success()) {
             return false;
         }
         let ok = tmux().args(["paste-buffer", "-p", "-d", "-b", &buf, "-t", &target]).status().await.is_ok_and(|s| s.success());
@@ -173,15 +191,44 @@ pub async fn paste(session: &str, text: &str, enter: bool) -> bool {
 
 /// Who has which session open; mirrored to a file gridterm reads for its
 /// REMOTE badge.
-#[derive(Default)]
 pub struct Viewers {
-    open: Mutex<HashMap<u64, (String, String, bool)>>,
+    open: Mutex<HashMap<u64, Viewer>>,
+    /// Last desktop notification per (email, session, control).
+    notified: Mutex<HashMap<(String, String, bool), std::time::Instant>>,
 }
 
+struct Viewer {
+    session: String,
+    email: String,
+    control: bool,
+    /// Sign-in session (cookie) of the connection.
+    token: String,
+}
+
+/// Open terminals allowed per account, and in all.
+pub const MAX_PER_EMAIL: usize = 24;
+pub const MAX_TOTAL: usize = 64;
+
 impl Viewers {
-    pub fn add(&self, id: u64, session: &str, email: &str, control: bool) {
-        self.open.lock().unwrap().insert(id, (session.to_string(), email.to_string(), control));
+    /// Starts empty, and says so to gridterm: a badge left by a crashed
+    /// server must not stay on.
+    pub fn new() -> Viewers {
+        let v = Viewers { open: Mutex::new(HashMap::new()), notified: Mutex::new(HashMap::new()) };
+        v.write();
+        v
+    }
+
+    /// Register a connection, unless the limits are reached.
+    pub fn add(&self, id: u64, session: &str, email: &str, control: bool, token: &str) -> bool {
+        {
+            let mut m = self.open.lock().unwrap();
+            if m.len() >= MAX_TOTAL || m.values().filter(|v| v.email == email).count() >= MAX_PER_EMAIL {
+                return false;
+            }
+            m.insert(id, Viewer { session: session.into(), email: email.into(), control, token: token.into() });
+        }
         self.write();
+        true
     }
 
     pub fn remove(&self, id: u64) {
@@ -190,21 +237,34 @@ impl Viewers {
     }
 
     pub fn watching(&self, session: &str) -> bool {
-        self.open.lock().unwrap().values().any(|(s, _, _)| s == session)
+        self.open.lock().unwrap().values().any(|v| v.session == session)
     }
 
-    /// `email` has this session open in control mode.
-    pub fn controlling(&self, session: &str, email: &str) -> bool {
-        self.open.lock().unwrap().values().any(|(s, e, c)| *c && s == session && e == email)
+    /// This sign-in (cookie) has the session open in control mode.
+    pub fn controlling(&self, session: &str, token: &str) -> bool {
+        self.open.lock().unwrap().values().any(|v| v.control && v.session == session && v.token == token)
+    }
+
+    /// Whether to send a desktop notification for this opening: once per
+    /// account, tab and mode in 10 minutes (reconnects stay quiet).
+    pub fn should_notify(&self, email: &str, session: &str, control: bool) -> bool {
+        let mut n = self.notified.lock().unwrap();
+        n.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(600));
+        let key = (email.to_string(), session.to_string(), control);
+        if n.contains_key(&key) {
+            return false;
+        }
+        n.insert(key, std::time::Instant::now());
+        true
     }
 
     pub fn snapshot(&self) -> HashMap<String, Vec<String>> {
         let mut m: HashMap<String, Vec<String>> = HashMap::new();
-        for (s, e, c) in self.open.lock().unwrap().values() {
-            let who = format!("{e} ({})", if *c { "control" } else { "view" });
-            let v = m.entry(s.clone()).or_default();
-            if !v.contains(&who) {
-                v.push(who);
+        for v in self.open.lock().unwrap().values() {
+            let who = format!("{} ({})", v.email, if v.control { "control" } else { "view" });
+            let e = m.entry(v.session.clone()).or_default();
+            if !e.contains(&who) {
+                e.push(who);
             }
         }
         m

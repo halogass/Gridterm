@@ -10,10 +10,35 @@ pub const SOCKET: &str = "gridterm";
 /// tmux user option that keeps a session away from remote access.
 pub const PRIVATE_OPT: &str = "@gt_private";
 
-pub fn available() -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join("tmux").is_file()))
-        .unwrap_or(false)
+/// Oldest tmux with everything gridterm uses (attach -f, copy-command,
+/// terminal-features).
+pub const MIN_VERSION: (u32, u32) = (3, 2);
+
+/// "tmux 3.4" / "tmux 3.2a" / "tmux next-3.5" → (3, 4) …
+pub fn parse_version(v: &str) -> Option<(u32, u32)> {
+    let num = v.split_whitespace().nth(1)?;
+    let num = num.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let mut it = num.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor: String = it.next().unwrap_or("0").chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((major, minor.parse().unwrap_or(0)))
+}
+
+/// Installed tmux version, if any.
+pub fn version() -> Option<(u32, u32)> {
+    let out = Command::new("tmux").arg("-V").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Ok, or a message saying what is missing.
+pub fn check() -> Result<(), String> {
+    match version() {
+        None => Err("tmux is not installed (sudo apt install tmux)".into()),
+        Some(v) if v < MIN_VERSION => {
+            Err(format!("tmux {}.{} is too old; gridterm needs {}.{} or newer", v.0, v.1, MIN_VERSION.0, MIN_VERSION.1))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// `gt-` + 10 random hex digits.
@@ -32,8 +57,17 @@ pub fn valid_name(s: &str) -> bool {
     s.len() == 13 && s.starts_with("gt-") && s[3..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+/// `$XDG_RUNTIME_DIR`, or a private folder in gridterm's state dir. Never
+/// a shared folder like /tmp, which another user could take over.
+/// gridterm-remote uses the same rule (remote/src/util.rs).
+pub fn runtime_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+        return d;
+    }
+    let d = crate::session::state_dir().join("run");
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    d
 }
 
 /// File tmux writes copied text to; gridterm puts it on the clipboard.
@@ -60,6 +94,8 @@ pub fn write_conf(state_dir: &Path, history: i64) -> PathBuf {
     let text = format!(
         "# Written by gridterm on every start; put your own settings in {user}\n\
          set -g status off\n\
+         set -g prefix None\n\
+         set -g prefix2 None\n\
          set -s escape-time 0\n\
          set -g mouse on\n\
          set -g history-limit {history}\n\
@@ -72,7 +108,7 @@ pub fn write_conf(state_dir: &Path, history: i64) -> PathBuf {
          set -g visual-bell off\n\
          set -g allow-passthrough on\n\
          set -s set-clipboard off\n\
-         set -s copy-command \"cat > '{clip}'\"\n\
+         set -s copy-command \"umask 077; cat > '{clip}'\"\n\
          set -g window-size latest\n\
          set -g aggressive-resize on\n\
          set -g destroy-unattached off\n\
@@ -85,6 +121,9 @@ pub fn write_conf(state_dir: &Path, history: i64) -> PathBuf {
     let _ = std::fs::create_dir_all(state_dir);
     let path = state_dir.join("tmux.conf");
     let _ = std::fs::write(&path, text);
+    // A tmux server already running (from an earlier gridterm) keeps the
+    // settings it started with; load the new ones into it.
+    let _ = tmux(&["source-file", &path.to_string_lossy()]).stdout(Stdio::null()).status();
     path
 }
 
@@ -103,6 +142,11 @@ fn tmux(args: &[&str]) -> Command {
     let mut c = Command::new("tmux");
     c.arg("-L").arg(SOCKET).args(args).stdin(Stdio::null()).stderr(Stdio::null());
     c
+}
+
+/// The session still exists.
+pub fn has_session(name: &str) -> bool {
+    tmux(&["has-session", "-t", &format!("={name}")]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// Pid of the shell inside the session (None until the session exists).
@@ -160,6 +204,17 @@ mod tests {
         assert!(!valid_name("gt-12345"));
         assert!(!valid_name("gt-zzzzzzzzzz"));
         assert!(!valid_name("xx-0123456789"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("tmux 3.4"), Some((3, 4)));
+        assert_eq!(parse_version("tmux 3.2a"), Some((3, 2)));
+        assert_eq!(parse_version("tmux 3.1c"), Some((3, 1)));
+        assert_eq!(parse_version("tmux next-3.5"), Some((3, 5)));
+        assert_eq!(parse_version("tmux 10"), Some((10, 0)));
+        assert!(parse_version("tmux 3.1c").unwrap() < MIN_VERSION);
+        assert_eq!(parse_version(""), None);
     }
 
     #[test]

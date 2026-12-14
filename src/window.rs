@@ -80,11 +80,12 @@ impl Win {
         );
         let mut tmux_warning = None;
         let tmux_conf = if cfg.tmux {
-            if crate::tmux::available() {
-                Some(crate::tmux::write_conf(&crate::session::state_dir(), cfg.scrollback))
-            } else {
-                tmux_warning = Some("[remote] tmux = true, but tmux is not installed (sudo apt install tmux). Tabs run without tmux.".to_string());
-                None
+            match crate::tmux::check() {
+                Ok(()) => Some(crate::tmux::write_conf(&crate::session::state_dir(), cfg.scrollback)),
+                Err(e) => {
+                    tmux_warning = Some(format!("[remote] tmux = true, but {e}. Tabs run without tmux."));
+                    None
+                }
             }
         } else {
             None
@@ -128,13 +129,16 @@ impl Win {
         let start_dir = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| crate::procinfo::home());
+        // A read-only window (its session slot is held by another window)
+        // must not attach to that window's tmux sessions.
+        let own_slot = win.session.writable();
         let mut node = saved
-            .map(|s| s.layout)
+            .map(|s| if own_slot { s.layout } else { s.layout.without_sessions() })
             .unwrap_or_else(|| Node::Pane(PaneState { tabs: vec![start_dir.clone()], ..Default::default() }));
         let mut warn: Option<String> = None;
         if let Some(name) = layout_arg {
             match dialogs::find_layout(&win.cfg, &name) {
-                Ok(n) => node = n,
+                Ok(n) => node = n.without_sessions(),
                 Err(e) => warn = Some(e),
             }
         }

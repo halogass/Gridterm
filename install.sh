@@ -9,6 +9,8 @@ set -eu
 
 APP_ID=io.github.halogass.Gridterm
 BINDIR="${BINDIR:-$HOME/.local/bin}"
+# Absolute, since it goes into the app-menu entry and the systemd units.
+case "$BINDIR" in /*) ;; *) BINDIR="$PWD/$BINDIR" ;; esac
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPDIR="$DATA/applications"
 ICONDIR="$DATA/icons/hicolor/scalable/apps"
@@ -16,6 +18,14 @@ DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
 UNITDIR="$CONF/systemd/user"
 cd "$(dirname "$0")"
+
+# The path goes into the app-menu entry and the systemd units; allow only
+# characters that need no escaping there (spaces are fine, it is quoted).
+case "$BINDIR" in
+    *[!A-Za-z0-9._/@+\ -]*)
+        echo "BINDIR may only contain letters, digits, spaces and . _ / @ + -  ($BINDIR)" >&2
+        exit 1 ;;
+esac
 
 refresh() {
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPDIR" >/dev/null 2>&1 || true
@@ -67,7 +77,7 @@ fi
 mkdir -p "$BINDIR" "$APPDIR" "$ICONDIR"
 install -m 755 "$BIN" "$BINDIR/gridterm"
 install -m 644 "data/$APP_ID.svg" "$ICONDIR/$APP_ID.svg"
-sed "s|^Exec=gridterm|Exec=$BINDIR/gridterm|" "data/$APP_ID.desktop" > "$APPDIR/$APP_ID.desktop"
+sed "s|^Exec=gridterm|Exec=\"$BINDIR/gridterm\"|" "data/$APP_ID.desktop" > "$APPDIR/$APP_ID.desktop"
 rm -f "$APPDIR/gridterm.desktop"   # name used by older versions
 refresh
 echo "Installed $BINDIR/gridterm, its icon, and an app-menu entry (search “gridterm”)."
@@ -91,13 +101,17 @@ if [ "${1:-}" = "--remote" ]; then
     install -m 755 "$RBIN" "$BINDIR/gridterm-remote"
     mkdir -p "$UNITDIR" "$CONF/gridterm"
     sed "s|@BINDIR@|$BINDIR|" data/remote/gridterm-remote.service > "$UNITDIR/gridterm-remote.service"
-    install -m 644 data/remote/gridterm-tunnel.service "$UNITDIR/gridterm-tunnel.service"
+    CLOUDFLARED="$(command -v cloudflared 2>/dev/null || echo /usr/bin/cloudflared)"
+    case "$CLOUDFLARED" in *[!A-Za-z0-9._/@+-]*) CLOUDFLARED=/usr/bin/cloudflared ;; esac
+    sed "s|@CLOUDFLARED@|$CLOUDFLARED|" data/remote/gridterm-tunnel.service > "$UNITDIR/gridterm-tunnel.service"
     install -m 644 data/remote/cloudflared.example.yml "$CONF/gridterm/cloudflared.example.yml"
     if [ ! -f "$CONF/gridterm/remote.toml" ]; then
         (umask 077; "$BINDIR/gridterm-remote" example-config > "$CONF/gridterm/remote.toml")
         echo "Wrote $CONF/gridterm/remote.toml: fill it in (docs/remote.md, step 2)."
     fi
     systemctl --user daemon-reload >/dev/null 2>&1 || true
+    # Already running: switch to the new binary now.
+    systemctl --user try-restart gridterm-remote.service >/dev/null 2>&1 || true
     echo "Installed $BINDIR/gridterm-remote and its systemd user units (not started)."
     echo "Next: docs/remote.md. Then set  [remote] tmux = true  in ~/.config/gridterm/config.toml"
     echo "and use the Remote button in gridterm's header bar to turn it on and off."

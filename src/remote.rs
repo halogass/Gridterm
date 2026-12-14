@@ -48,7 +48,7 @@ pub fn remove_status(window: &str) {
 }
 
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+    crate::tmux::runtime_dir()
 }
 
 /// tmux session → who has it open remotely ("name@example.com (control)").

@@ -1,19 +1,46 @@
 //! Second factor: passkeys (Face ID, fingerprint, security key), sign-in
 //! sessions and the one-time code that lets a new device add its passkey.
+//!
+//! passkeys.json is the only copy of the passkeys. The server and the
+//! command line (`revoke`) both change it under an flock, and the server
+//! checks it (by modification time) on every request, so removing a device
+//! ends its sign-ins at once.
 
 use crate::config::Config;
 use crate::util;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use webauthn_rs::prelude::*;
+
+/// How a request uses the session (decides which timers it refreshes).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Use {
+    /// Only check it (background checks).
+    Peek,
+    /// The page is open and visible (polls, keep-alive pings).
+    Seen,
+    /// The person did something (typed, tapped, changed something).
+    Active,
+}
 
 pub struct Session {
     pub email: String,
     pub csrf: String,
-    created: Instant,
-    last: Instant,
+    /// Passkey this session signed in with (None: test builds only).
+    pub cred: Option<String>,
+    created: u64,
+    last_active: u64,
+    last_seen: u64,
+}
+
+/// What a valid session gives a request.
+#[derive(Clone)]
+pub struct SessionInfo {
+    pub csrf: String,
+    pub cred: Option<String>,
 }
 
 enum Ceremony {
@@ -50,17 +77,20 @@ struct Enrol {
     hash: String,
     expires: u64,
     tries: u32,
+    /// Account the code is for.
+    #[serde(default)]
+    email: Option<String>,
 }
 
 pub struct Auth {
     webauthn: Webauthn,
     sessions: Mutex<HashMap<String, Session>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
-    /// Serialises changes to passkeys.json (the file is the only copy, so
-    /// `gridterm-remote revoke` takes effect at once).
-    store: Mutex<()>,
-    session_ttl: Duration,
-    idle_ttl: Duration,
+    /// Credential ids in passkeys.json, re-read when the file changes.
+    keys: Mutex<(Option<SystemTime>, HashSet<String>)>,
+    session_secs: u64,
+    idle_secs: u64,
+    lock_secs: u64,
 }
 
 const CEREMONY_TTL: Duration = Duration::from_secs(300);
@@ -75,35 +105,83 @@ fn enrol_path() -> std::path::PathBuf {
     util::data_dir().join("enrol.json")
 }
 
-fn load_store() -> Store {
-    std::fs::read(store_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// Exclusive lock on the passkey store, shared with the command line.
+struct StoreLock(std::fs::File);
+
+impl StoreLock {
+    fn take() -> Result<StoreLock, String> {
+        let dir = util::data_dir();
+        util::ensure_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("passkeys.lock"))
+            .map_err(|e| format!("passkeys.lock: {e}"))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err("cannot lock passkeys.json".into());
+        }
+        Ok(StoreLock(f))
+    }
 }
 
-fn save_store(s: &Store) {
-    if let Ok(b) = serde_json::to_vec_pretty(s) {
-        if let Err(e) = util::write_private(&store_path(), &b) {
-            eprintln!("gridterm-remote: cannot save passkeys: {e}");
-        }
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+/// The store; empty if there is none yet. An unreadable or damaged file is
+/// an error, never "no passkeys": writing then would wipe every key.
+fn load_store() -> Result<Store, String> {
+    match std::fs::read(store_path()) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{} is damaged ({e}); fix or move it", store_path().display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(e) => Err(format!("cannot read {}: {e}", store_path().display())),
+    }
+}
+
+fn save_store(s: &Store) -> Result<(), String> {
+    let b = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    util::write_private(&store_path(), &b).map_err(|e| format!("cannot save passkeys: {e}"))
+}
+
+/// Load, change and save the store under the lock.
+fn change_store<R>(f: impl FnOnce(&mut Store) -> Result<R, String>) -> Result<R, String> {
+    let _lock = StoreLock::take()?;
+    let mut s = load_store()?;
+    let r = f(&mut s)?;
+    save_store(&s)?;
+    Ok(r)
+}
+
+fn read_store() -> Result<Store, String> {
+    let _lock = StoreLock::take()?;
+    load_store()
 }
 
 fn normalise_code(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-/// Create a one-time code (valid `minutes`) that lets one new device add a
-/// passkey. Run on the PC: `gridterm-remote enrol`.
-pub fn new_enrol_code(minutes: u64) -> std::io::Result<String> {
+/// Create a one-time code (valid `minutes`) that lets one new device of
+/// `email` add a passkey. Run on the PC: `gridterm-remote enrol`.
+pub fn new_enrol_code(minutes: u64, email: &str) -> std::io::Result<String> {
     let raw = util::random_bytes::<10>();
     let code: String = raw.iter().map(|b| CODE_ALPHABET[(*b as usize) % CODE_ALPHABET.len()] as char).collect();
-    let e = Enrol { hash: util::sha256_hex(code.as_bytes()), expires: util::now_secs() + minutes * 60, tries: 0 };
+    let e = Enrol {
+        hash: util::sha256_hex(code.as_bytes()),
+        expires: util::now_secs() + minutes * 60,
+        tries: 0,
+        email: Some(email.to_string()),
+    };
     util::write_private(&enrol_path(), &serde_json::to_vec(&e).unwrap_or_default())?;
     Ok(format!("{}-{}", &code[..5], &code[5..]))
 }
 
-/// Check the enrolment code and use it up: one code adds one device.
-/// Wrong guesses count against it (at most MAX_ENROL_TRIES).
-fn take_enrol_code(code: &str) -> Result<(), &'static str> {
+/// Check the enrolment code and use it up: one code adds one device of the
+/// account it was made for. Wrong guesses count against it.
+fn take_enrol_code(code: &str, email: &str) -> Result<(), &'static str> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = enrol_path();
@@ -123,6 +201,10 @@ fn take_enrol_code(code: &str) -> Result<(), &'static str> {
         }
         return Err("wrong code");
     }
+    if e.email.as_deref().is_some_and(|m| m != email) {
+        // Right code, wrong account: keep it for the right one.
+        return Err("this code was made for another account");
+    }
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
@@ -134,19 +216,13 @@ pub fn enrol_open() -> bool {
         .is_some_and(|e| util::now_secs() <= e.expires && e.tries < MAX_ENROL_TRIES)
 }
 
-pub fn list_keys() -> Vec<StoredKey> {
-    load_store().keys
+pub fn list_keys() -> Result<Vec<StoredKey>, String> {
+    Ok(read_store()?.keys)
 }
 
 /// Remove a passkey by its position in `list_keys` (1-based).
-pub fn revoke_key(n: usize) -> Option<StoredKey> {
-    let mut s = load_store();
-    if n == 0 || n > s.keys.len() {
-        return None;
-    }
-    let k = s.keys.remove(n - 1);
-    save_store(&s);
-    Some(k)
+pub fn revoke_key(n: usize) -> Result<Option<StoredKey>, String> {
+    change_store(|s| Ok((n >= 1 && n <= s.keys.len()).then(|| s.keys.remove(n - 1))))
 }
 
 impl Auth {
@@ -158,59 +234,98 @@ impl Auth {
             .rp_name("gridterm")
             .build()
             .map_err(|e| format!("passkeys: {e}"))?;
+        // Refuse to start on a damaged store rather than treat it as empty.
+        read_store()?;
         Ok(Auth {
             webauthn,
             sessions: Mutex::new(HashMap::new()),
             ceremonies: Mutex::new(HashMap::new()),
-            store: Mutex::new(()),
-            session_ttl: Duration::from_secs(cfg.session_secs),
-            idle_ttl: Duration::from_secs(cfg.idle_secs),
+            keys: Mutex::new((None, HashSet::new())),
+            session_secs: cfg.session_secs,
+            idle_secs: cfg.idle_secs,
+            lock_secs: cfg.lock_secs,
         })
     }
 
     pub fn has_passkey(&self, email: &str) -> bool {
-        let _lock = self.store.lock().unwrap();
-        load_store().keys.iter().any(|k| k.email == email)
+        read_store().is_ok_and(|s| s.keys.iter().any(|k| k.email == email))
     }
 
-    /// A signed-in session for `email`; refreshes its idle timer.
-    pub fn session(&self, token: &str, email: &str, touch: bool) -> Option<(String, String)> {
+    /// The passkey `cred` is still in passkeys.json.
+    pub fn cred_valid(&self, cred: &str) -> bool {
+        self.key_exists(cred)
+    }
+
+    fn key_exists(&self, cred: &str) -> bool {
+        let mtime = std::fs::metadata(store_path()).and_then(|m| m.modified()).ok();
+        let mut k = self.keys.lock().unwrap();
+        if k.0.is_none() || k.0 != mtime {
+            match read_store() {
+                Ok(s) => *k = (mtime, s.keys.into_iter().map(|x| x.id).collect()),
+                // Unreadable: no key counts (fail closed); retry next time.
+                Err(_) => *k = (None, HashSet::new()),
+            }
+        }
+        k.1.contains(cred)
+    }
+
+    fn live(&self, s: &Session, now: u64) -> bool {
+        now.saturating_sub(s.created) < self.session_secs
+            && now.saturating_sub(s.last_active) < self.idle_secs
+            // A visible page is seen every 30 s; longer means it was in the
+            // background (or the phone was off): it must unlock again.
+            && now.saturating_sub(s.last_seen) < self.lock_secs
+            && s.cred.as_deref().is_none_or(|c| self.key_exists(c))
+    }
+
+    /// A signed-in session for `email`, refreshing the timers `how` says.
+    /// Wall-clock time, so a suspended PC does not stretch sessions.
+    pub fn session(&self, token: &str, email: &str, how: Use) -> Option<SessionInfo> {
+        if token.is_empty() {
+            return None;
+        }
+        let now = util::now_secs();
         let mut map = self.sessions.lock().unwrap();
         let s = map.get(token)?;
-        let (live, same) = (s.created.elapsed() < self.session_ttl && s.last.elapsed() < self.idle_ttl, s.email == email);
-        if !live {
+        // Another account presenting this cookie gets nothing, and cannot
+        // end the owner's session either.
+        if s.email != email {
+            return None;
+        }
+        if !self.live(s, now) {
             map.remove(token);
             return None;
         }
-        // Another account presenting this cookie gets nothing, and cannot
-        // end the owner's session either.
-        if !same {
-            return None;
-        }
         let s = map.get_mut(token)?;
-        if touch {
-            s.last = Instant::now();
+        if how != Use::Peek {
+            s.last_seen = now;
         }
-        Some((s.email.clone(), s.csrf.clone()))
+        if how == Use::Active {
+            s.last_active = now;
+        }
+        Some(SessionInfo { csrf: s.csrf.clone(), cred: s.cred.clone() })
     }
 
     pub fn end_session(&self, token: &str) {
         self.sessions.lock().unwrap().remove(token);
     }
 
-    fn new_session(&self, email: &str) -> String {
+    fn new_session(&self, email: &str, cred: Option<String>) -> String {
         let token = util::token();
-        let now = Instant::now();
+        let now = util::now_secs();
         let mut map = self.sessions.lock().unwrap();
-        map.retain(|_, s| s.created.elapsed() < self.session_ttl && s.last.elapsed() < self.idle_ttl);
-        map.insert(token.clone(), Session { email: email.to_string(), csrf: util::token(), created: now, last: now });
+        map.retain(|_, s| self.live(s, now));
+        map.insert(
+            token.clone(),
+            Session { email: email.to_string(), csrf: util::token(), cred, created: now, last_active: now, last_seen: now },
+        );
         token
     }
 
     /// Only in test builds (`--features test-login`): skips the passkey.
     #[cfg(feature = "test-login")]
     pub fn test_session(&self, email: &str) -> String {
-        self.new_session(email)
+        self.new_session(email, None)
     }
 
     /// Pending sign-ins are capped (per account and in all) so a flood of
@@ -249,16 +364,13 @@ impl Auth {
 
     /// Step 1 of adding a device: needs the one-time code from the PC.
     pub fn register_start(&self, email: &str, code: &str) -> Result<(String, CreationChallengeResponse), String> {
-        take_enrol_code(code)?;
-        let (uid, exclude) = {
-            let _lock = self.store.lock().unwrap();
-            let mut st = load_store();
+        take_enrol_code(code, email)?;
+        let (uid, exclude) = change_store(|st| {
             let uid = *st.users.entry(email.to_string()).or_insert_with(Uuid::new_v4);
             let exclude: Vec<CredentialID> =
                 st.keys.iter().filter(|k| k.email == email).map(|k| k.passkey.cred_id().clone()).collect();
-            save_store(&st);
-            (uid, exclude)
-        };
+            Ok((uid, exclude))
+        })?;
         let (ccr, state) = self
             .webauthn
             .start_passkey_registration(uid, email, email, Some(exclude))
@@ -277,27 +389,23 @@ impl Auth {
         let passkey = self.webauthn.finish_passkey_registration(cred, &state).map_err(|e| format!("passkey not accepted: {e}"))?;
         let label: String = label.chars().filter(|c| !c.is_control()).take(60).collect();
         let now = util::now_secs();
-        {
-            let _lock = self.store.lock().unwrap();
-            let mut st = load_store();
+        let id = util::hex(passkey.cred_id().as_ref());
+        change_store(|st| {
             st.keys.push(StoredKey {
-                id: util::hex(passkey.cred_id().as_ref()),
+                id: id.clone(),
                 email: email.to_string(),
                 label: if label.is_empty() { "device".into() } else { label },
                 created: now,
                 last_used: now,
                 passkey,
             });
-            save_store(&st);
-        }
-        Ok(self.new_session(email))
+            Ok(())
+        })?;
+        Ok(self.new_session(email, Some(id)))
     }
 
     pub fn login_start(&self, email: &str) -> Result<(String, RequestChallengeResponse), String> {
-        let keys: Vec<Passkey> = {
-            let _lock = self.store.lock().unwrap();
-            load_store().keys.iter().filter(|k| k.email == email).map(|k| k.passkey.clone()).collect()
-        };
+        let keys: Vec<Passkey> = read_store()?.keys.iter().filter(|k| k.email == email).map(|k| k.passkey.clone()).collect();
         if keys.is_empty() {
             return Err("no passkey for this account yet".into());
         }
@@ -316,19 +424,17 @@ impl Auth {
         if !res.user_verified() {
             return Err("the passkey did not verify you (PIN, face or fingerprint)".into());
         }
-        {
-            // Read the file again: the key may have been revoked since
-            // login_start, and must not be written back.
-            let _lock = self.store.lock().unwrap();
-            let mut st = load_store();
+        // Read the file again under the lock: the key may have been revoked
+        // since login_start, and must not be written back.
+        let id = change_store(|st| {
             let Some(k) = st.keys.iter_mut().find(|k| k.email == email && k.passkey.cred_id() == res.cred_id()) else {
                 return Err("this passkey was removed".into());
             };
             k.passkey.update_credential(&res);
             k.last_used = util::now_secs();
-            save_store(&st);
-        }
-        Ok(self.new_session(email))
+            Ok(k.id.clone())
+        })?;
+        Ok(self.new_session(email, Some(id)))
     }
 }
 

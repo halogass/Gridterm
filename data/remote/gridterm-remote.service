@@ -7,7 +7,7 @@ Documentation=https://github.com/halogass/Gridterm/blob/main/docs/remote.md
 
 [Service]
 Type=simple
-ExecStart=@BINDIR@/gridterm-remote serve
+ExecStart="@BINDIR@/gridterm-remote" serve
 Restart=on-failure
 RestartSec=3
 UMask=0077

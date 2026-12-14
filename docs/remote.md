@@ -133,7 +133,9 @@ Adding a device needs a one-time code from the computer itself:
 gridterm-remote enrol
 ```
 
-It prints a code that works once, for 10 minutes. On your phone, open
+It prints a code that works once, for 10 minutes, and only for the
+Cloudflare account it was made for. With more than one email in
+`allowed_emails`, say which: `gridterm-remote enrol you@example.com`. On your phone, open
 `https://term.example.com`, sign in to Cloudflare, tap **Add this device**,
 type the code and create the passkey. After that, the phone unlocks with
 **Unlock with passkey**.
@@ -153,16 +155,18 @@ To add a laptop or another phone, run `gridterm-remote enrol` again.
 - **Typing bar** (control mode): write or dictate a whole line, then **Send**. It is pasted
   in one go and followed by Enter, so it suits prompts for coding agents.
 - **Fit:** in control mode, resizes the terminal to your phone so long lines
-  wrap. The desktop pane gets the same size while you stay, and goes back
-  when you leave.
+  wrap. The desktop pane gets the same size while you type on the phone; when
+  the desktop is used, it takes its size back until you type on the phone again.
 - **Scroll back:** the ↑ button (or pull down at the top) shows the tab's
   history as text you can select and copy.
 - **Swipe** left or right to go to the next or previous tab.
-- **Notifications:** the bell button turns on phone notifications for when a
-  pane needs you and nobody has it open. On an iPhone, first add the page to
+- **Notifications:** the bell button turns phone notifications on or off for
+  this device. They come when a pane needs you and nobody has it open, and
+  stop when that device's passkey is removed. On an iPhone, first add the page to
   your Home Screen (Share → Add to Home Screen) and open it from there.
 - **Lock:** the lock button signs the device out. The page also locks itself
-  after 5 minutes in the background.
+  after 5 minutes in the background (the server enforces this too), and its
+  terminals disconnect while it is in the background.
 
 ## Hiding a tab
 
@@ -172,8 +176,9 @@ Its title bar says "hidden from remote". Use it for tabs with secrets on
 screen.
 
 A hidden tab is kept out of the app, but it is not a security boundary
-against someone in control mode. Control mode is a shell running as you, so
-that person could read any tab with tmux commands. If you switch a remote
+against someone in control mode. **Control mode is a full shell running as
+you**: that person can read any tab, any file, and change the audit log
+file. Treat "take control" as giving SSH access. If you switch a remote
 view to another tab with tmux keys, the view closes.
 
 ## Devices, sign-in and logs
@@ -186,15 +191,19 @@ gridterm-remote passkeys
 gridterm-remote revoke 2
 ```
 
-`passkeys` lists the devices that can sign in; `revoke N` removes one. To
-lock everyone out at once, stop remote access with the **Remote** button.
+`passkeys` lists the devices that can sign in; `revoke N` removes one, and
+ends its open sessions and terminals at once. To lock everyone out at once,
+stop remote access with the **Remote** button. Removing an email from
+`allowed_emails` (then restarting) or from the Access policy also closes
+open terminals, within the Access token's lifetime.
 For an extra layer you can also revoke the person's sessions in Cloudflare
 (**Zero Trust → My Team → Users**).
 
 Every sign-in, failed attempt, refused request, opened tab and stop is
 logged, with the email and IP address, to
-`~/.local/state/gridterm/remote-server/audit.log`. What you type is never
-logged. The desktop also gets a notification when someone starts viewing or
+`~/.local/state/gridterm/remote-server/audit.log`, and a copy of each line
+goes to the journal (`journalctl --user -u gridterm-remote | grep audit:`),
+which a remote shell cannot rewrite. What you type is never logged. The desktop also gets a notification when someone starts viewing or
 controlling a tab, and the pane shows a blue **REMOTE** badge.
 
 The server's data (passkeys, push keys, audit log) is in
@@ -206,9 +215,9 @@ The server's data (passkeys, push keys, audit log) is in
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `session_hours` | 12 | A passkey sign-in lasts at most this long. |
-| `idle_minutes` | 30 | It ends sooner after this long without use. |
-| `lock_minutes` | 5 | The page locks after this long in the background. |
+| `session_hours` | 12 | A passkey sign-in lasts at most this long (at most 24). |
+| `idle_minutes` | 30 | It ends sooner after this long without typing or tapping (at most 60). |
+| `lock_minutes` | 5 | ...or after this long with the page in the background (2 to 60). |
 | `push` | true | Allow phone notifications. |
 
 Restart the service after a change (click **Remote** off and on).
@@ -223,6 +232,10 @@ Restart the service after a change (click **Remote** off and on).
 - A stolen Cloudflare session cookie: not enough without a passkey device.
 - A lost phone: it still needs its screen lock to use the passkey; revoke it
   with `gridterm-remote revoke`.
+- Passkeys that sync (iCloud Keychain, Google Password Manager) are as safe
+  as that account: anyone who gets into it gets the passkey. Protect it with
+  its own strong sign-in. (In NIST SP 800-63B terms a synced passkey is AAL2,
+  a device-bound one AAL3.)
 - **Not covered:** someone who has your unlocked phone while it is signed in,
   or who controls your Cloudflare account. Anyone you let in can run any
   command as you. Only allow your own email addresses.

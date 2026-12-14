@@ -28,15 +28,25 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Per-boot files shared with gridterm (who is viewing what).
+/// `$XDG_RUNTIME_DIR`, or a private folder in gridterm's state dir; never
+/// a shared folder like /tmp. Same rule as gridterm (src/tmux.rs).
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("gridterm").join("run"))
         .join("gridterm-remote")
 }
 
+/// Create `dir` (mode 0700) and make sure it is ours: a real folder, not a
+/// symlink, owned by this user.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(dir)?;
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::other(format!("{} is not a folder owned by you", dir.display())));
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 

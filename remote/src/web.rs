@@ -4,7 +4,7 @@
 //! passkey session cookie, and changes need its CSRF token.
 
 use crate::access::Access;
-use crate::auth::Auth;
+use crate::auth::{Auth, SessionInfo, Use};
 use crate::config::Config;
 use crate::panes::{self, Viewers};
 use crate::push::Push;
@@ -30,6 +30,10 @@ pub struct AppState {
 
 #[derive(Clone)]
 struct Email(String);
+
+/// Expiry of the request's Cloudflare Access token (Unix seconds).
+#[derive(Clone, Copy)]
+struct AccessExp(u64);
 
 type St = State<Arc<AppState>>;
 
@@ -69,19 +73,22 @@ fn set_session_cookie(cfg: &Config, token: &str, max_age: u64) -> HeaderValue {
     .expect("cookie")
 }
 
-/// The passkey session; for changes also its CSRF token.
-fn need_session(st: &AppState, headers: &HeaderMap, email: &str, change: bool) -> Result<String, Response> {
+/// The passkey session; for changes also its CSRF token. Changes count as
+/// activity; reads (the page's polling) only as "the page is open".
+fn need_session(st: &AppState, headers: &HeaderMap, email: &str, change: bool) -> Result<(String, SessionInfo), Response> {
     let token = cookie(headers, session_cookie(&st.cfg)).unwrap_or_default();
-    let Some((_, csrf)) = st.auth.session(&token, email, true) else {
+    let how = if change { Use::Active } else { Use::Seen };
+    let Some(info) = st.auth.session(&token, email, how) else {
         return Err(deny(StatusCode::UNAUTHORIZED, "sign in with your passkey"));
     };
     if change {
         let sent = headers.get("x-gt-csrf").and_then(|v| v.to_str().ok()).unwrap_or("");
-        if !util::ct_eq(sent.as_bytes(), csrf.as_bytes()) {
+        if !util::ct_eq(sent.as_bytes(), info.csrf.as_bytes()) {
+            audit::log(email, &client_ip(headers), "refused: bad request token (CSRF)");
             return Err(deny(StatusCode::FORBIDDEN, "bad request token"));
         }
     }
-    Ok(token)
+    Ok((token, info))
 }
 
 fn same_origin(st: &AppState, headers: &HeaderMap) -> bool {
@@ -95,7 +102,7 @@ async fn security_headers(State(st): St, req: Request, next: Next) -> Response {
     let csp = format!(
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; \
          connect-src 'self' {ws}://{host}; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'",
+         frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
         host = st.cfg.public_host
     );
     let set = |h: &mut HeaderMap, k: &'static str, v: &str| {
@@ -109,9 +116,14 @@ async fn security_headers(State(st): St, req: Request, next: Next) -> Response {
     set(h, "x-frame-options", "DENY");
     set(h, "cross-origin-opener-policy", "same-origin");
     set(h, "cross-origin-resource-policy", "same-origin");
-    set(h, "permissions-policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=()");
+    set(
+        h,
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), usb=(), payment=(), clipboard-read=(), display-capture=(), \
+         hid=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)",
+    );
     if st.cfg.secure {
-        set(h, "strict-transport-security", "max-age=31536000");
+        set(h, "strict-transport-security", "max-age=31536000; includeSubDomains");
     }
     if !h.contains_key(header::CACHE_CONTROL) {
         set(h, "cache-control", "no-store");
@@ -132,7 +144,7 @@ async fn gate(State(st): St, mut req: Request, next: Next) -> Response {
         .map(str::to_string)
         .or_else(|| cookie(req.headers(), "CF_Authorization"))
         .unwrap_or_default();
-    let email = match st.access.verify(&token).await {
+    let (email, exp) = match st.access.verify(&token).await {
         Ok(e) => e,
         Err(why) => {
             if !token.is_empty() {
@@ -144,10 +156,12 @@ async fn gate(State(st): St, mut req: Request, next: Next) -> Response {
     if req.method() != Method::GET && req.method() != Method::HEAD {
         let custom = req.headers().get("x-gt-request").and_then(|v| v.to_str().ok()) == Some("1");
         if !same_origin(&st, req.headers()) || !custom {
+            audit::log(&email, &client_ip(req.headers()), &format!("refused: cross-site request to {}", req.uri().path()));
             return deny(StatusCode::FORBIDDEN, "cross-site request refused");
         }
     }
     req.extensions_mut().insert(Email(email));
+    req.extensions_mut().insert(AccessExp(exp));
     next.run(req).await
 }
 
@@ -165,11 +179,11 @@ macro_rules! asset {
 
 async fn me(State(st): St, Extension(Email(email)): Extension<Email>, headers: HeaderMap) -> Response {
     let token = cookie(&headers, session_cookie(&st.cfg)).unwrap_or_default();
-    let s = st.auth.session(&token, &email, false);
+    let s = st.auth.session(&token, &email, Use::Peek);
     Json(json!({
         "email": email,
         "signedIn": s.is_some(),
-        "csrf": s.map(|(_, c)| c),
+        "csrf": s.map(|i| i.csrf),
         "hasPasskey": st.auth.has_passkey(&email),
         "enrolOpen": crate::auth::enrol_open(),
         "lockSecs": st.cfg.lock_secs,
@@ -244,8 +258,22 @@ async fn login_finish(State(st): St, Extension(Email(email)): Extension<Email>, 
     }
 }
 
-async fn logout(State(st): St, Extension(Email(email)): Extension<Email>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct LogoutB {
+    /// Also stop this device's notifications (locking keeps them: they are
+    /// for when the app is closed).
+    #[serde(default)]
+    forget: bool,
+}
+
+async fn logout(State(st): St, Extension(Email(email)): Extension<Email>, headers: HeaderMap, body: Option<Json<LogoutB>>) -> Response {
     let token = cookie(&headers, session_cookie(&st.cfg)).unwrap_or_default();
+    let forget = body.is_some_and(|b| b.forget);
+    if let (true, Some(info), Some(push)) = (forget, st.auth.session(&token, &email, Use::Peek), st.push.as_ref()) {
+        if let Some(cred) = info.cred {
+            push.forget_device(&cred);
+        }
+    }
     st.auth.end_session(&token);
     audit::log(&email, &client_ip(&headers), "signed out");
     let mut r = Json(json!({"ok": true})).into_response();
@@ -287,9 +315,10 @@ struct PasteB {
 }
 
 async fn paste(State(st): St, Extension(Email(email)): Extension<Email>, headers: HeaderMap, Json(b): Json<PasteB>) -> Response {
-    if let Err(r) = need_session(&st, &headers, &email, true) {
-        return r;
-    }
+    let token = match need_session(&st, &headers, &email, true) {
+        Ok((t, _)) => t,
+        Err(r) => return r,
+    };
     if b.text.len() > 64 * 1024 {
         return api_err("text too long");
     }
@@ -298,7 +327,7 @@ async fn paste(State(st): St, Extension(Email(email)): Extension<Email>, headers
     }
     // Typing needs control mode, which the desktop is told about (badge,
     // notification, audit log), so pasting can never happen unseen.
-    if !st.viewers.controlling(&b.session, &email) {
+    if !st.viewers.controlling(&b.session, &token) {
         return deny(StatusCode::FORBIDDEN, "take control of this tab first");
     }
     audit::log(&email, &client_ip(&headers), &format!("paste {} ({} bytes{})", b.session, b.text.len(), if b.enter { " + Enter" } else { "" }));
@@ -315,11 +344,12 @@ struct SubB {
 }
 
 async fn push_subscribe(State(st): St, Extension(Email(email)): Extension<Email>, headers: HeaderMap, Json(b): Json<SubB>) -> Response {
-    if let Err(r) = need_session(&st, &headers, &email, true) {
-        return r;
-    }
+    let info = match need_session(&st, &headers, &email, true) {
+        Ok((_, i)) => i,
+        Err(r) => return r,
+    };
     let Some(push) = st.push.as_ref() else { return api_err("notifications are off") };
-    match push.subscribe(&email, b.subscription) {
+    match push.subscribe(&email, info.cred, b.subscription) {
         Ok(()) => {
             audit::log(&email, &client_ip(&headers), "notifications on");
             Json(json!({"ok": true})).into_response()
@@ -338,7 +368,7 @@ async fn push_unsubscribe(State(st): St, Extension(Email(email)): Extension<Emai
         return r;
     }
     if let Some(p) = st.push.as_ref() {
-        p.unsubscribe(&b.endpoint);
+        p.unsubscribe(&email, &b.endpoint);
     }
     Json(json!({"ok": true})).into_response()
 }
@@ -352,23 +382,25 @@ struct WsQ {
 async fn ws_term(
     State(st): St,
     Extension(Email(email)): Extension<Email>,
+    Extension(AccessExp(access_exp)): Extension<AccessExp>,
     headers: HeaderMap,
     Path(s): Path<String>,
     Query(q): Query<WsQ>,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !same_origin(&st, &headers) {
+        audit::log(&email, &client_ip(&headers), "refused: cross-site terminal connection");
         return deny(StatusCode::FORBIDDEN, "cross-site connection refused");
     }
     let token = match need_session(&st, &headers, &email, false) {
-        Ok(t) => t,
+        Ok((t, _)) => t,
         Err(r) => return r,
     };
     if !panes::may_open(&s).await {
         return deny(StatusCode::NOT_FOUND, "no such tab");
     }
     let control = q.mode.as_deref() == Some("control");
-    let open = term::Open { session: s, email, token, control, fit: control && q.fit == Some(1), ip: client_ip(&headers) };
+    let open = term::Open { session: s, email, token, control, fit: control && q.fit == Some(1), ip: client_ip(&headers), access_exp };
     let st2 = st.clone();
     ws.max_message_size(256 * 1024).on_upgrade(move |sock| term::run(st2, sock, open))
 }
@@ -381,13 +413,19 @@ async fn test_login(State(st): St, Extension(Email(email)): Extension<Email>) ->
     r
 }
 
+/// The page itself: never stored, so Back after signing out cannot show it.
+async fn index() -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], include_bytes!("../web/index.html").as_slice())
+        .into_response()
+}
+
 async fn not_found() -> Response {
     deny(StatusCode::NOT_FOUND, "not found")
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let r = Router::new()
-        .route("/", asset!("index.html", "text/html; charset=utf-8"))
+        .route("/", get(index))
         .route("/app.js", asset!("app.js", "text/javascript; charset=utf-8"))
         .route("/app.css", asset!("app.css", "text/css; charset=utf-8"))
         .route("/sw.js", asset!("sw.js", "text/javascript; charset=utf-8"))

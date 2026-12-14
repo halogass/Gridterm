@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 #[derive(Deserialize)]
 struct Claims {
     email: Option<String>,
+    exp: u64,
 }
 
 struct Keys {
@@ -89,8 +90,9 @@ impl Access {
         }
     }
 
-    /// The signed-in account's email, if the token is valid and allowed.
-    pub async fn verify(&self, token: &str) -> Result<String, &'static str> {
+    /// The signed-in account's email and the token's expiry (Unix seconds),
+    /// if the token is valid and the account allowed.
+    pub async fn verify(&self, token: &str) -> Result<(String, u64), &'static str> {
         if token.is_empty() || token.len() > 8192 {
             return Err("no Access token");
         }
@@ -112,6 +114,6 @@ impl Access {
         if !self.allowed.iter().any(|a| a == &email) {
             return Err("account not allowed");
         }
-        Ok(email)
+        Ok((email, data.claims.exp))
     }
 }
