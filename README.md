@@ -54,6 +54,8 @@ busy and then go quiet, are highlighted until you look at them.
   dividers to resize.
 - **Drag panes**: drag a pane by its title bar and drop it in the middle of
   another pane to swap them, or on an edge to dock beside it.
+- **Drop files**: drop files or images from your file manager onto a terminal
+  to type their paths (quoted for the shell); dropped text is pasted.
 - **Zoom**: make one pane fill the window for a moment, then put it back.
 - **Full screen**: F11 hides the title bar and gives the whole screen to
   your terminals.

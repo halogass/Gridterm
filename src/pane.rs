@@ -191,6 +191,7 @@ impl Tab {
             }
         });
         self.term.add_controller(click);
+        self.setup_file_drop();
 
         let w = Rc::downgrade(self);
         self.button.connect_clicked(move |_| {
@@ -216,6 +217,44 @@ impl Tab {
             }
         });
         self.button.add_controller(middle);
+    }
+
+    /// Files dropped on the terminal are typed in as shell-quoted paths and
+    /// dropped text is pasted, like gnome-terminal. VTE does not do this
+    /// itself. Only COPY is offered, so a file manager never moves the file.
+    fn setup_file_drop(self: &Rc<Self>) {
+        let target = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
+        target.set_types(&[gdk::FileList::static_type(), String::static_type()]);
+        let w = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let Some(t) = w.upgrade() else { return false };
+            if let Ok(list) = value.get::<gdk::FileList>() {
+                let mut text = String::new();
+                for f in list.files() {
+                    let p = f.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| f.uri().into());
+                    text.push_str(&shell_quote(&p));
+                    text.push(' ');
+                }
+                if text.is_empty() {
+                    return false;
+                }
+                t.term.feed_child(text.as_bytes());
+            } else if let Ok(s) = value.get::<String>() {
+                // A pane dragged by its title bar is handled by the drop zones.
+                if s.is_empty() || s.starts_with("gridterm-pane:") {
+                    return false;
+                }
+                t.term.paste_text(&s);
+            } else {
+                return false;
+            }
+            if let Some(win) = t.win.upgrade() {
+                win.focus_pane(t.pane_id.get());
+            }
+            t.term.grab_focus();
+            true
+        });
+        self.term.add_controller(target);
     }
 
     fn fg_pgrp(&self) -> Option<i32> {
@@ -304,6 +343,20 @@ impl Tab {
                 }
             }
         }
+    }
+}
+
+/// Quote a path for the shell: plain names stay as they are, anything else
+/// goes in single quotes (`it's` -> `'it'\''s'`).
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=~".contains(c))
+        && !s.starts_with('~')
+        && !s.starts_with('=');
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -724,5 +777,19 @@ impl Pane {
     /// Names of programs running in this pane's tabs.
     pub fn busy(&self) -> Vec<String> {
         self.tabs.borrow().iter().filter_map(|t| t.busy()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn quotes_paths_for_the_shell() {
+        assert_eq!(shell_quote("/home/me/shot.png"), "/home/me/shot.png");
+        assert_eq!(shell_quote("/home/me/My Pics/a b.png"), "'/home/me/My Pics/a b.png'");
+        assert_eq!(shell_quote("/tmp/it's.txt"), r"'/tmp/it'\''s.txt'");
+        assert_eq!(shell_quote("/tmp/$HOME;rm"), "'/tmp/$HOME;rm'");
+        assert_eq!(shell_quote("~x"), "'~x'");
     }
 }
