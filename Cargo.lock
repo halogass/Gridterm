@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "gridterm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "gtk4",
  "libc",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "gridterm-remote"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "base64 0.23.1",

@@ -1,6 +1,6 @@
 [package]
 name = "gridterm-remote"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Remote access to gridterm's terminals from a phone or laptop browser"
 license = "MIT"
