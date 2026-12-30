@@ -159,6 +159,10 @@ To add a laptop or another phone, run `gridterm-remote enrol` again.
   the desktop is used, it takes its size back until you type on the phone again.
 - **Scroll back:** the ↑ button (or pull down at the top) shows the tab's
   history as text you can select and copy.
+- **Full-screen programs** (some coding agents, `less`, `vim`) keep
+  their own history, so scroll back only has their current screen. Take
+  control, then drag up or down to scroll the program itself; the desktop
+  scrolls with it.
 - **Swipe** left or right to go to the next or previous tab.
 - **Notifications:** the bell button turns phone notifications on or off for
   this device. They come when a pane needs you and nobody has it open, and

@@ -5,7 +5,8 @@
 //! only), `{"t":"resize","cols":80,"rows":24}` (fit-to-phone only),
 //! `{"t":"ping"}` every 30 s while the page is visible.
 //! Server → browser: binary = terminal output; text = `{"t":"size",...}`
-//! whenever the terminal size changes.
+//! whenever the terminal size changes, and `{"t":"screen",...}` when a
+//! full-screen program starts or ends (the page scrolls those differently).
 
 use crate::auth::Use;
 use crate::web::AppState;
@@ -68,7 +69,9 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
         return;
     }
     let _registered = Registered(&state, id);
-    let (mut cols, mut rows) = panes::window_size(&o.session).await.unwrap_or((80, 24));
+    let first = panes::screen(&o.session).await.unwrap_or(panes::Screen { cols: 80, rows: 24, alt: false, mouse: false });
+    let (mut cols, mut rows) = (first.cols, first.rows);
+    let mut kind = (first.alt, first.mouse);
     let pty = match native_pty_system().openpty(size(cols, rows)) {
         Ok(p) => p,
         Err(e) => {
@@ -144,7 +147,8 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
     }
 
     let size_msg = |c: u16, r: u16| Message::Text(format!("{{\"t\":\"size\",\"cols\":{c},\"rows\":{r}}}").into());
-    let mut alive = ws.send(size_msg(cols, rows)).await.is_ok();
+    let screen_msg = |(alt, mouse): (bool, bool)| Message::Text(format!("{{\"t\":\"screen\",\"alt\":{alt},\"mouse\":{mouse}}}").into());
+    let mut alive = ws.send(size_msg(cols, rows)).await.is_ok() && ws.send(screen_msg(kind)).await.is_ok();
     let mut last_ping = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut ticks: u64 = 0;
@@ -225,11 +229,16 @@ pub async fn run(state: Arc<AppState>, mut ws: WebSocket, o: Open) {
                 // the page shows that until the phone types (it then asks
                 // for its own size first).
                 {
-                    if let Some((c, r)) = panes::window_size(&o.session).await {
+                    if let Some(s) = panes::screen(&o.session).await {
+                        let (c, r) = (s.cols, s.rows);
+                        if (s.alt, s.mouse) != kind {
+                            kind = (s.alt, s.mouse);
+                            alive = ws.send(screen_msg(kind)).await.is_ok();
+                        }
                         if (c, r) != (cols, rows) {
                             (cols, rows) = (c, r);
                             let _ = master.resize(size(c, r));
-                            alive = ws.send(size_msg(c, r)).await.is_ok();
+                            alive = alive && ws.send(size_msg(c, r)).await.is_ok();
                         }
                     }
                 }

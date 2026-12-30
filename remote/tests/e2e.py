@@ -17,6 +17,7 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -244,10 +245,15 @@ def main():
     if a.fake_status:
         session = "gt-00000000e2"
         tmux("new-session", "-d", "-s", session, "-x", "100", "-y", "30", "bash", "--norc", "--noprofile")
+        for opt, val in [("prefix", "None"), ("prefix2", "None"), ("mouse", "on")]:  # as gridterm's tmux.conf
+            tmux("set-option", "-g", opt, val)
         st = {"version": 1, "pid": None, "window": "test", "layout": {"pane": 1, "active": 0, "focused": True, "tabs": [
             {"session": session, "cwd": "~/proj", "branch": "main", "command": None, "title": None, "attention": False, "private": False}]}}
-        # A long-lived process named "gridterm" stands in for the window.
-        holder = subprocess.Popen(["bash", "-c", "exec -a gridterm sleep 600"], env=env)
+        # A long-lived process named "gridterm" stands in for the window (the
+        # server checks the kernel's name for it, which is the file's name).
+        if not os.path.lexists(f"{wd}/gridterm"):
+            os.symlink(shutil.which("sleep"), f"{wd}/gridterm")
+        holder = subprocess.Popen([f"{wd}/gridterm", "600"], env=env)
         st["pid"] = holder.pid
         time.sleep(0.2)
         with open(f"{wd}/home/.state/gridterm/remote/test.json", "w") as f:
@@ -423,7 +429,9 @@ def run_tests(a, env, wd, session, tmux):
                     except asyncio.TimeoutError:
                         m = None
                     if isinstance(m, str):
-                        size = json.loads(m)
+                        d = json.loads(m)
+                        if d.get("t") == "size":
+                            size = d
                     elif m:
                         got += m
                     if send and not sent and size:
@@ -446,6 +454,45 @@ def run_tests(a, env, wd, session, tmux):
     check("view-only: typing is ignored", "VIEWTYPED-2" not in screen)
     st, got, size = asyncio.run(ws_run("control", send="echo CTRL-$((3*7))\r", want="CTRL-21"))
     check("control: typing works", st == "open" and b"CTRL-21" in got, got[-200:])
+
+    # A full-screen program with its own history: the page
+    # is told about it, and wheel events reach it.
+    prog = (r"import sys,tty,termios,os;o=termios.tcgetattr(0);tty.setraw(0);"
+            r"os.write(1,b'\x1b[?1049h\x1b[?1000h\x1b[?1006hPROG');b=b'';"
+            r"exec('while b\'q\' not in b:\n b=os.read(0,99)\n os.write(1,b\'UP \' if b\'[<64;\' in b else b\'-\')');"
+            r"os.write(1,b'\x1b[?1006l\x1b[?1000l\x1b[?1049l');termios.tcsetattr(0,0,o)")
+    with open(f"{wd}/prog.py", "w") as f:
+        f.write(prog)
+
+    async def program():
+        hdrs = {"Cf-Access-Jwt-Assertion": token(), "Cookie": cookie}
+        kinds, got = [], b""
+        async with websockets.connect(f"ws://localhost:{PORT}/ws/term/{session}?mode=control", additional_headers=hdrs, origin=ORIGIN) as ws:
+            async def read(until, secs=5):
+                nonlocal got
+                end = time.time() + secs
+                while time.time() < end and not until():
+                    try:
+                        m = await asyncio.wait_for(ws.recv(), timeout=0.3)
+                    except asyncio.TimeoutError:
+                        continue
+                    if isinstance(m, bytes):
+                        got += m
+                    elif json.loads(m).get("t") == "screen":
+                        kinds.append(json.loads(m))
+            say = lambda d: ws.send(json.dumps({"t": "in", "d": d}))
+            await read(lambda: kinds)
+            await say(f"python3 -I {wd}/prog.py\r")
+            await read(lambda: len(kinds) > 1)
+            await say("\x1b[<64;5;5M")
+            await read(lambda: b"UP" in got)
+            await say("q")
+            await read(lambda: len(kinds) > 2)
+        return [(k["alt"], k["mouse"]) for k in kinds], got
+
+    kinds, got = asyncio.run(program())
+    check("page is told when a full-screen program starts and ends", kinds == [(False, False), (True, True), (False, False)], kinds)
+    check("wheel reaches a full-screen program", b"UP" in got, got[-200:])
 
     other = "gt-00000000f1"
     tmux("new-session", "-d", "-s", other, "-x", "80", "-y", "24", "bash", "--norc", "--noprofile")

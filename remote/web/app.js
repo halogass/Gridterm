@@ -31,6 +31,7 @@ const S = {
   retry: 0,
   term: null,
   size: { cols: 80, rows: 24 },
+  screen: { alt: false, mouse: false }, // full-screen program? does it take the mouse?
   scale: store.get('gt.scale', 1),
   ctrl: false,
   alt: false,
@@ -575,6 +576,8 @@ function connect() {
         S.size = { cols: d.cols, rows: d.rows };
         // Fit mode: asks for the phone's size if this is not it yet.
         layoutTerm();
+      } else if (d.t === 'screen') {
+        S.screen = { alt: !!d.alt, mouse: !!d.mouse };
       }
     } else {
       S.term.write(new Uint8Array(m.data));
@@ -607,6 +610,7 @@ function openTerm(session) {
   S.fit = false;
   S.ctrl = S.alt = false;
   S.size = { cols: 80, rows: 24 };
+  S.screen = { alt: false, mouse: false };
   show('term');
   $('t-box').textContent = '';
   S.term = new window.Terminal({
@@ -725,16 +729,89 @@ function autoGrow() {
 }
 
 // Swipe left/right: next/previous tab. Pinch: font size. Double-tap: fit.
-// Pull down at the top: scroll-back view.
+// Drag up/down: move over a zoomed-in screen first; past its edge, scroll a
+// full-screen program (control mode), or open the scroll-back view.
+
+// Full-screen programs (some coding agents, less, vim) keep their own history, which
+// tmux does not have. Scroll them as a terminal does: with the mouse wheel if
+// they take the mouse, else with the arrow keys. Returns the pixels used.
+function scrollProgram(px) {
+  const line = Math.max(4, (S.term ? S.term.options.fontSize : 10) * 1.2);
+  const step = S.screen.mouse ? Math.max(12, 3 * line) : Math.max(8, line);
+  const n = Math.min(20, Math.floor(Math.abs(px) / step));
+  if (!n) return 0;
+  const older = px > 0;
+  const at = `${Math.ceil(S.size.cols / 2)};${Math.ceil(S.size.rows / 2)}M`;
+  const one = S.screen.mouse ? `\x1b[<${older ? 64 : 65};${at}` : (older ? '\x1b[A' : '\x1b[B');
+  sendInput(one.repeat(n));
+  return Math.sign(px) * n * step;
+}
+
 function setupGestures() {
   const wrap = $('t-wrap');
+  let drag = null, glide = 0;
+  const canScroll = () => S.current && S.control && S.screen.alt;
+  // What a one-finger drag does, decided on its first move (the browser
+  // takes the drag over if that move is not claimed).
+  const dragKind = (dx, dy) => {
+    if (Math.abs(dy) <= Math.abs(dx)) return '';
+    const older = dy > 0;
+    const edge = older ? wrap.scrollTop <= 0 : wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 1;
+    if (!edge) return '';
+    if (S.screen.alt) return S.control ? 'program' : 'locked';
+    return older ? 'history' : '';
+  };
+  const dragMove = (e) => {
+    const t = e.touches[0];
+    if (!drag) {
+      const dy = t.clientY - start.y;
+      drag = { kind: dragKind(t.clientX - start.x, dy), y: start.y, at: performance.now(), v: 0, rest: 0, opened: false };
+    }
+    if (!drag.kind) return;
+    if (e.cancelable) e.preventDefault();
+    const now = performance.now();
+    const d = t.clientY - drag.y;
+    drag.v = 0.6 * drag.v + 0.4 * (d / Math.max(1, now - drag.at));
+    drag.y = t.clientY;
+    drag.at = now;
+    if (drag.kind === 'program') {
+      if (!canScroll()) return;
+      drag.rest += d;
+      drag.rest -= scrollProgram(drag.rest);
+    } else if (drag.kind === 'history') {
+      if (!drag.opened) {
+        if (t.clientY - start.y > 40) { drag.opened = true; openHistory(); }
+      } else if (!$('hist').hidden) $('hist-text').scrollTop -= d; // the same drag goes on
+    } else if (!drag.opened && Math.abs(t.clientY - start.y) > 40) {
+      drag.opened = true;
+      toast('Tap "Take control" to scroll this program');
+    }
+  };
+  // Keep going after a flick.
+  const flick = (d) => {
+    if (d.kind !== 'program' || performance.now() - d.at > 80 || Math.abs(d.v) < 0.3) return;
+    const session = S.current;
+    let v = Math.max(-4, Math.min(4, d.v)), rest = d.rest, last = performance.now();
+    const tick = (now) => {
+      const dt = Math.min(50, Math.max(0, now - last));
+      last = now;
+      if (S.current !== session || !canScroll()) return;
+      rest += v * dt;
+      rest -= scrollProgram(rest);
+      v *= Math.exp(-dt / 325);
+      if (Math.abs(v) > 0.05) glide = requestAnimationFrame(tick);
+    };
+    glide = requestAnimationFrame(tick);
+  };
   let start = null, pinch = null, lastTap = 0;
   const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
   wrap.addEventListener('touchstart', (e) => {
+    cancelAnimationFrame(glide);
+    drag = null;
     if (e.touches.length === 2) { pinch = { d: dist(e.touches), s: S.scale }; start = null; return; }
     if (e.touches.length === 1) {
       const t = e.touches[0];
-      start = { x: t.clientX, y: t.clientY, at: Date.now(), top: wrap.scrollTop, canX: wrap.scrollWidth <= wrap.clientWidth + 2 };
+      start = { x: t.clientX, y: t.clientY, at: Date.now(), canX: wrap.scrollWidth <= wrap.clientWidth + 2 };
     }
   }, { passive: true });
   wrap.addEventListener('touchmove', (e) => {
@@ -742,8 +819,9 @@ function setupGestures() {
       e.preventDefault();
       S.scale = Math.min(4, Math.max(0.5, pinch.s * dist(e.touches) / pinch.d));
       layoutTerm();
-    }
+    } else if (start && e.touches.length === 1) dragMove(e);
   }, { passive: false });
+  wrap.addEventListener('touchcancel', () => { start = drag = pinch = null; });
   wrap.addEventListener('touchend', (e) => {
     if (pinch) {
       if (e.touches.length === 0) { store.set('gt.scale', S.scale); pinch = null; if (S.fit) layoutTerm(); }
@@ -752,15 +830,15 @@ function setupGestures() {
     if (!start || e.changedTouches.length !== 1) return;
     const t = e.changedTouches[0];
     const dx = t.clientX - start.x, dy = t.clientY - start.y, dt = Date.now() - start.at;
-    const s0 = start;
-    start = null;
+    const s0 = start, d0 = drag;
+    start = drag = null;
+    if (d0 && d0.kind) { flick(d0); return; }
     if (Math.abs(dx) < 10 && Math.abs(dy) < 10 && dt < 300) {
       if (Date.now() - lastTap < 320) { S.scale = 1; store.set('gt.scale', 1); layoutTerm(); lastTap = 0; } else lastTap = Date.now();
       return;
     }
     if (dt > 700) return;
-    if (s0.canX && Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) { step(dx < 0 ? 1 : -1); return; }
-    if (dy > 80 && Math.abs(dy) > 2 * Math.abs(dx) && s0.top <= 0) openHistory();
+    if (s0.canX && Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) { step(dx < 0 ? 1 : -1); }
   });
 }
 
@@ -846,6 +924,7 @@ async function openHistory() {
     pre.append(ansiToNodes(String(text).replace(/\n+$/, '\n')));
     $('hist').hidden = false;
     pre.scrollTop = pre.scrollHeight;
+    if (S.screen.alt) toast(S.control ? 'Only this screen: the program keeps its own history. Drag the terminal to scroll it.' : 'Only this screen: the program keeps its own history. Take control, then drag to scroll it.', 5000);
   } catch (e) {
     if (!(e instanceof AuthError)) toast(e.message);
   }

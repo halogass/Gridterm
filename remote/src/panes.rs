@@ -125,18 +125,29 @@ pub async fn client_session(pid: u32) -> Option<String> {
         .find_map(|l| l.split_once(' ').filter(|(p, _)| *p == want).map(|(_, s)| s.to_string()))
 }
 
-pub async fn window_size(session: &str) -> Option<(u16, u16)> {
+/// What the page needs to know about a tab's screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Screen {
+    pub cols: u16,
+    pub rows: u16,
+    /// A full-screen program (its history is its own, not tmux's).
+    pub alt: bool,
+    /// The program takes mouse events, so it can be scrolled with the wheel.
+    pub mouse: bool,
+}
+
+pub async fn screen(session: &str) -> Option<Screen> {
     let o = tmux()
-        .args(["display-message", "-p", "-t", &format!("={session}:"), "#{window_width} #{window_height}"])
+        .args(["display-message", "-p", "-t", &format!("={session}:"), "#{window_width} #{window_height} #{alternate_on} #{mouse_any_flag}"])
         .output()
         .await
         .ok()?;
     let s = String::from_utf8_lossy(&o.stdout);
     let mut it = s.split_whitespace().map(|x| x.parse::<u16>().ok());
-    match (it.next()??, it.next()??) {
-        (w, h) if w > 0 && h > 0 => Some((w, h)),
-        _ => None,
-    }
+    let (cols, rows) = (it.next()??, it.next()??);
+    let mut flag = || it.next().flatten() == Some(1);
+    let (alt, mouse) = (flag(), flag());
+    (cols > 0 && rows > 0).then_some(Screen { cols, rows, alt, mouse })
 }
 
 /// Recent output with colours, for the scroll-back view.
